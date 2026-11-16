@@ -293,7 +293,7 @@ describe('canDecide locks', () => {
     expect(rejected).toEqual({ ok: true, state: 'rejected' })
   })
 
-  it('keeps an old stored hints field from blocking approval', () => {
+  it('tolerates extra keys written by an older version', () => {
     const created = submit()
     if (!created.ok) throw new Error('expected submit to succeed')
     db.prepare('UPDATE entries SET checks = ? WHERE id = ?')

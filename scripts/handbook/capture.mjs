@@ -44,11 +44,15 @@ const xResponses = new Map([
 
 function fail(message) { throw new Error(message) }
 
-function jwt(role, account = 1) {
+// Working-session tokens omit tfaRequired. Mail callback tokens set it.
+// Outbox accepts a mail token only after its own TOTP, not as a bearer credential.
+function jwt(role, account = 1, tfaRequired = false) {
   const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url')
   const header = encode({ alg: 'HS256', typ: 'JWT' })
   // Shape: the DFX API, src/shared/auth/jwt-payload.interface.ts
-  const payload = encode({ address: 'handbook@example.invalid', user: 1, account, role: role === 'ADMIN' ? 'Admin' : 'Outbox', exp: 4102444800, tfaRequired: true })
+  const claims = { address: 'handbook@example.invalid', user: 1, account, role: role === 'ADMIN' ? 'Admin' : 'Outbox', exp: 4102444800 }
+  if (tfaRequired) claims.tfaRequired = true
+  const payload = encode(claims)
   const signature = createHmac('sha256', secret).update(`${header}.${payload}`).digest('base64url')
   return `${header}.${payload}.${signature}`
 }
@@ -488,12 +492,21 @@ async function main() {
   const loginPage = await loginContext.newPage()
   await loginPage.goto(`http://127.0.0.1:${appPort}/login`)
   await capture(loginPage, '06-login', '01-login', ['Sign in with email', 'Sign in with wallet', 'No wallet found. Install or enable a browser wallet.'])
+  const walletContext = await browser.newContext({ viewport, deviceScaleFactor })
+  await walletContext.addInitScript(() => {
+    window.ethereum = { request() { return new Promise(() => {}) } }
+  })
+  const walletPage = await walletContext.newPage()
+  await walletPage.goto(`http://127.0.0.1:${appPort}/login`)
+  if (await walletPage.locator('#wallet-login').isDisabled()) fail('06-login/08-wallet-present: Connect wallet is inactive')
+  await capture(walletPage, '06-login', '08-wallet-present', ['Sign in with email', 'Sign in with wallet', 'Connect wallet', 'For approvers.'], { absent: ['No wallet found'] })
+  await walletContext.close()
   await loginPage.locator('#mail').fill('test@example.invalid')
   await Promise.all([loginPage.waitForNavigation(), loginPage.locator('form[action="/auth/mail"] button').click()])
   await capture(loginPage, '06-login', '02-mail-sent', ['Open the link in the email to continue'])
   if (await loginPage.locator('.result-icon.success').count() !== 1 || await loginPage.locator('.result-icon.error').count() !== 0) fail('06-login/02-mail-sent: expected success icon without error icon')
-  await loginPage.goto(`http://127.0.0.1:${appPort}/auth/callback?session=${encodeURIComponent(jwt('OUTBOX'))}`)
-  await capture(loginPage, '06-login', '03-tfa-setup', [totpSecret, 'six-digit code'])
+  await loginPage.goto(`http://127.0.0.1:${appPort}/auth/callback?session=${encodeURIComponent(jwt('OUTBOX', 1, true))}`)
+  await capture(loginPage, '06-login', '03-tfa-setup', [totpSecret, 'otpauth://totp/', 'six-digit code'])
   tfaMode = 'configured'
   await loginPage.reload()
   await capture(loginPage, '06-login', '04-tfa-code', ['six-digit code'], { absent: ['Set up your authenticator', 'Secret:'] })
@@ -506,7 +519,7 @@ async function main() {
   await Promise.all([loginPage.waitForNavigation(), loginPage.locator('form[action="/auth/tfa"] button').click()])
   await capture(loginPage, '06-login', '06-kyc', ['no verified name'], { absent: ['six-digit code'] })
   tfaMode = 'retry'
-  await loginPage.goto(`http://127.0.0.1:${appPort}/auth/callback?session=${encodeURIComponent(jwt('OUTBOX'))}`)
+  await loginPage.goto(`http://127.0.0.1:${appPort}/auth/callback?session=${encodeURIComponent(jwt('OUTBOX', 1, true))}`)
   await loginPage.locator('#code').fill('123456')
   await Promise.all([loginPage.waitForNavigation(), loginPage.locator('form[action="/auth/tfa"] button').click()])
   await capture(loginPage, '06-login', '07-tfa-retry', ['Please try again.', 'six-digit code'], { absent: ['Invalid code'] })
@@ -546,6 +559,8 @@ async function main() {
   await imageTextReview
   await composer.page.getByText('No blocking findings.', { exact: true }).waitFor()
   await composer.page.locator('#image').setInputFiles({ name: 'handbook-image.png', mimeType: 'image/png', buffer: testPng })
+  const selectedName = await composer.page.locator('#image').evaluate((input) => input.files?.[0]?.name ?? '')
+  if (selectedName !== 'handbook-image.png') fail('07-image-selected: file input does not hold handbook-image.png')
   await composer.page.locator('#image-preview:not([hidden])').waitFor()
   await capture(composer.page, '01-composer', '07-image-selected', ['Submit for approval'])
 

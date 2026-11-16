@@ -32,15 +32,16 @@
     "src/server.ts",
     "src/shutdown.ts",
     "src/status.ts",
+    "src/test-fixtures/legacy-audit.ts",
     "src/time.ts",
     "src/twitter-text.d.ts",
     "src/x-client.ts"
   ],
-  "inputsSha256": "a632960f02a37d115803a017afc6bdcf19dd8dd7ee398792718dfad6a17506e3",
+  "inputsSha256": "9564a5b3631185d4ed0eeef452bb47abecd856d8249dedbc4e78509396faae4e",
   "viewport": {
     "width": 760,
     "height": "visible body content + 24px"
   },
   "deviceScaleFactor": 2,
-  "count": 50
+  "count": 51
 }

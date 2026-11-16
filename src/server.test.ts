@@ -12,6 +12,7 @@ import { createHttpIntrospect, type Identity, type Introspect } from './identity
 import {
   createOutboxServer,
   sessionCookie,
+  tfaCookie,
   type OutboxServerDeps
 } from './server'
 
@@ -83,11 +84,6 @@ type Harness = {
 }
 
 const harnesses: Harness[] = []
-
-it('removes expired pending sessions at server startup and keeps fresh ones', async () => {
-  const h = await start({ seedPending: true })
-  expect(h.db.prepare('SELECT id FROM auth_pending').all()).toEqual([{ id: 'fresh' }])
-})
 
 function mailToken(overrides: Record<string, unknown> = {}): string {
   const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url')
@@ -253,7 +249,34 @@ function submitJson(
   })
 }
 
+describe('server startup', () => {
+  it('removes expired pending sessions at server startup and keeps fresh ones', async () => {
+    const h = await start({ seedPending: true })
+    expect(h.db.prepare('SELECT id FROM auth_pending').all()).toEqual([{ id: 'fresh' }])
+  })
+})
+
 describe('mail login', () => {
+  it('does not ask the backend to send mail when email sign-in is not configured', async () => {
+    let calls = 0
+    const h = await start({
+      jwtSecret: '',
+      fetch: async () => {
+        calls += 1
+        return new Response(null, { status: 201 })
+      }
+    })
+    const result = await call(h.port, '/auth/mail', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: 'mail=a%40example.invalid'
+    })
+    expect(result.status).toBe(503)
+    expect(result.text).toContain('Sign-in not possible')
+    expect(result.text).toContain('Email sign-in is not configured.')
+    expect(calls).toBe(0)
+  })
+
   it('rejects the callback when JWT verification is not configured', async () => {
     const h = await start({ jwtSecret: '' })
     const result = await call(h.port, `/auth/callback?session=${encodeURIComponent(mailToken())}`)
@@ -346,6 +369,23 @@ describe('mail login', () => {
     const wrong = await submitCode('123456')
     expect(wrong.text).toContain('Invalid code')
     expect(wrong.text).toContain('name="code"')
+  })
+
+  it.each([503, 429])('keeps the pending session when verification returns %s', async (status) => {
+    // Constructed: no captured /v1/auth/2fa/verify body for this status; the page uses the status only.
+    const h = await start({ fetch: async () => Response.json({ statusCode: status }, { status }) })
+    const callback = await call(h.port, `/auth/callback?session=${encodeURIComponent(mailToken())}`)
+    const cookie = callback.headers.get('set-cookie')!.split(';')[0]!
+    const result = await call(h.port, '/auth/tfa', {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/x-www-form-urlencoded' },
+      body: 'code=123456'
+    })
+    expect(result.status).toBe(502)
+    expect(result.text).toContain('Please try again later.')
+    expect(result.text).toContain('name="code"')
+    expect(result.text).not.toContain('Invalid code')
+    expect(h.db.prepare('SELECT COUNT(*) AS n FROM auth_pending').get()).toEqual({ n: 1 })
   })
 
   it('creates a pending cookie, verifies TOTP with the same token, and consumes it', async () => {
@@ -501,6 +541,101 @@ describe('wallet and API login', () => {
     const result = await call(h.port, '/auth/callback', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ accessToken: TOKEN_A }) })
     expect(result.json).toEqual({ ok: true })
     expect(roles).toEqual(['ADMIN', 'OUTBOX'])
+  })
+
+  it('accepts a mail token only after Outbox TOTP and still accepts a wallet cookie without that proof', async () => {
+    const token = mailToken()
+    const calls: string[] = []
+    // Introspection returns 200 for this mail token: the backend lets a recent STRICT-2FA session through. Outbox must still refuse the raw token.
+    const seeing: Introspect = async (_presented, role) => {
+      calls.push(role)
+      return { ok: true, user: 1, account: 1, role: 'OUTBOX' }
+    }
+    const h = await start({
+      fetch: async (input) => {
+        const url = String(input)
+        if (url.includes('/2fa/verify')) return new Response(null, { status: 201 })
+        return Response.json(TFA_CONFLICT, { status: 409 })
+      },
+      introspect: seeing
+    })
+    const callback = await call(h.port, '/auth/callback', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ accessToken: token })
+    })
+    expect(callback.status).toBe(403)
+    expect(callback.json).toEqual({ ok: false, reason: 'totp-required' })
+    expect(callback.headers.getSetCookie()).toEqual([])
+    expect(calls).toEqual([])
+
+    const bearer = await call(h.port, '/api/me', { token })
+    expect(bearer.status).toBe(401)
+    expect(bearer.json).toEqual({ ok: false, reason: 'auth-failed', detail: 'Sign in required.' })
+
+    const bare = await call(h.port, '/api/me', { headers: { cookie: `outbox=${encodeURIComponent(token)}` } })
+    expect(bare.status).toBe(401)
+    expect(bare.json).toEqual({ ok: false, reason: 'auth-failed', detail: 'Sign in required.' })
+    const html = await call(h.port, '/', { headers: { cookie: `outbox=${encodeURIComponent(token)}` } })
+    expect(html.status).toBe(302)
+    expect(html.location).toBe('/login')
+    const wrong = await call(h.port, '/api/me', {
+      headers: { cookie: `outbox=${encodeURIComponent(token)}; outbox_tfa=not-the-proof` }
+    })
+    expect(wrong.status).toBe(401)
+    expect(calls).toEqual([])
+
+    const started = await call(h.port, `/auth/callback?session=${encodeURIComponent(token)}`)
+    const pending = started.headers.get('set-cookie')!.split(';')[0]!
+    const verified = await call(h.port, '/auth/tfa', {
+      method: 'POST',
+      headers: { cookie: pending, 'content-type': 'application/x-www-form-urlencoded' },
+      body: 'code=123456'
+    })
+    expect(verified.status).toBe(302)
+    const issued = verified.headers.getSetCookie()
+    const session = issued.find((value) => value.startsWith('outbox='))
+    const proof = issued.find((value) => value.startsWith('outbox_tfa='))
+    expect(session).toBeDefined()
+    expect(proof?.split(';')[0]).toBe(tfaCookie(token, 'test-jwt-secret').split(';')[0])
+    expect(proof).toContain('Path=/')
+    expect(proof).toContain('HttpOnly')
+    expect(proof).toContain('Secure')
+    expect(proof).toContain('SameSite=Strict')
+    const both = `${session!.split(';')[0]}; ${proof!.split(';')[0]}`
+    const me = await call(h.port, '/api/me', { headers: { cookie: both } })
+    expect(me.status).toBe(200)
+
+    const wallet = await call(h.port, '/api/me', { headers: { cookie: `outbox=${TOKEN_A}` } })
+    expect(wallet.status).toBe(200)
+
+    const logout = await call(h.port, '/auth/logout', { method: 'POST', headers: { cookie: both } })
+    const cleared = logout.headers.getSetCookie()
+    expect(cleared.some((value) => value.startsWith('outbox=') && value.includes('Max-Age=0'))).toBe(true)
+    expect(cleared.some((value) => value.startsWith('outbox_tfa=') && value.includes('Max-Age=0'))).toBe(true)
+  })
+
+  it('rejects a bearer mail token when the TOTP proof cookie matches', async () => {
+    const token = mailToken()
+    const proof = tfaCookie(token, 'test-jwt-secret').split(';')[0]!
+    const h = await start({
+      introspect: async () => ({ ok: true, user: 1, account: 1, role: 'OUTBOX' })
+    })
+    const res = await call(h.port, '/api/me', { token, headers: { cookie: proof } })
+    expect(res.status).toBe(401)
+    expect(res.json).toEqual({ ok: false, reason: 'auth-failed', detail: 'Sign in required.' })
+  })
+
+  it('accepts a session cookie when the token has no tfaRequired claim and no TOTP proof', async () => {
+    // JSON.stringify drops undefined, so the payload has no tfaRequired key.
+    const token = mailToken({ tfaRequired: undefined })
+    const payload = JSON.parse(Buffer.from(token.split('.')[1]!, 'base64url').toString('utf8')) as Record<string, unknown>
+    expect(payload).not.toHaveProperty('tfaRequired')
+    const h = await start({
+      introspect: async () => ({ ok: true, user: 1, account: 1, role: 'OUTBOX' })
+    })
+    const res = await call(h.port, '/api/me', { headers: { cookie: `outbox=${encodeURIComponent(token)}` } })
+    expect(res.status).toBe(200)
   })
 })
 
@@ -1195,7 +1330,7 @@ describe('no publish-now', () => {
 })
 
 describe('log denylist', () => {
-  it('does not write Cookie or Bearer values into the log output', async () => {
+  it('does not log request headers', async () => {
     const h = await start()
     const res = await call(h.port, '/api/submit', {
       method: 'POST',
@@ -1217,7 +1352,7 @@ describe('log denylist', () => {
     expect(joined).not.toMatch(/Bearer\s+(?!(\*\*\*))/i)
   })
 
-  it('masks the session cookie when it is not the first cookie in the header', async () => {
+  it('does not log request headers', async () => {
     const h = await start()
     const res = await call(h.port, '/api/submit', {
       method: 'POST',
@@ -1826,6 +1961,19 @@ describe('POST /api/review', () => {
     expect(entryCount(h.db)).toBe(0)
   })
 
+  it('rejects review text that is empty', async () => {
+    const h = await start()
+    const res = await call(h.port, '/api/review', {
+      method: 'POST',
+      token: TOKEN_A,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: '   ' })
+    })
+    expect(res.status).toBe(400)
+    expect(res.json).toEqual({ ok: false, reason: 'invalid-request', detail: 'Text is required.' })
+    expect(entryCount(h.db)).toBe(0)
+  })
+
   it('ignores emoji, long sentences, and text over 280 characters', async () => {
     const h = await start()
     const longText = `😀 ${Array.from({ length: 40 }, (_, index) => `word${index}`).join(' ')} ${'long '.repeat(60)}`
@@ -1843,6 +1991,9 @@ describe('POST /api/review', () => {
     const created = await submitJson(h.port, TOKEN_A, { text: longText, scheduledAt: FUTURE_LOCAL })
     const bundleId = (created.json as { bundleId: string }).bundleId
     const page = await call(h.port, `/review/${bundleId}`, { token: TOKEN_A })
+    expect(created.status).toBe(200)
+    expect((created.json as { ok?: boolean }).ok).toBe(true)
+    expect(page.status).toBe(200)
     expect(page.text).not.toContain('More than 0 emoji.')
     expect(page.text).not.toContain('A sentence is longer than 35 words.')
     expect(page.text).not.toContain('Character count')

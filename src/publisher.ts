@@ -55,8 +55,8 @@ export function createPublisher(deps: PublisherDeps) {
       const reset = deps.x.rateLimitUntil?.() ?? 0
       if (reset > now()) {
         state = 'bad'
-        deps.alert({ kind: 'failed', detail: `X rate limit resets at ${new Date(reset).toISOString()}` })
         lastProbeAt = Number.NEGATIVE_INFINITY
+        logFailure(`X rate limit resets at ${new Date(reset).toISOString()}`)
       }
     } catch {
       state = 'bad'
@@ -93,8 +93,8 @@ export function createPublisher(deps: PublisherDeps) {
 
       let dispatchStarted = false
       let result: PublishResult | null = null
+      let needsLogin = false
       try {
-        let needsLogin = false
         let imageBytes: Buffer | null = null
         try {
           if (post.imageSha256 !== null) {
@@ -199,6 +199,19 @@ export function createPublisher(deps: PublisherDeps) {
             postId: post.postId,
             detail: 'could not record publish outcome'
           })
+        }
+        if (needsLogin) {
+          state = 'bad'
+          lastProbeAt = now()
+          try {
+            deps.alert({
+              kind: 'needs-login',
+              postId: post.postId,
+              detail: result?.error ?? 'X login required'
+            })
+          } catch {
+            logFailure('Publisher alert failed')
+          }
         }
       }
     }

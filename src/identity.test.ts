@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto'
 import { describe, expect, it, vi } from 'vitest'
-import { createHttpIntrospect } from './identity'
+import { createHttpIntrospect, unverifiedTfaRequired } from './identity'
 
 const secret = 'test-only-secret'
 
@@ -197,5 +197,28 @@ describe('createHttpIntrospect', () => {
       status: 502
     })
     expect(capturedSignal).toBeInstanceOf(AbortSignal)
+  })
+})
+
+function segment(payload: unknown): string {
+  const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url')
+  // Constructed: three JWT segments. The signature is not checked.
+  return `${encode({ alg: 'HS256' })}.${encode(payload)}.sig`
+}
+
+describe('unverifiedTfaRequired', () => {
+  it('returns true only when tfaRequired is true', () => {
+    expect(unverifiedTfaRequired(segment({ tfaRequired: true }))).toBe(true)
+  })
+
+  it('returns false when tfaRequired is false or absent', () => {
+    expect(unverifiedTfaRequired(segment({ tfaRequired: false }))).toBe(false)
+    expect(unverifiedTfaRequired(segment({ role: 'Outbox' }))).toBe(false)
+  })
+
+  it('returns false for a non-jwt and for a broken payload', () => {
+    expect(unverifiedTfaRequired('not-a-jwt')).toBe(false)
+    expect(unverifiedTfaRequired('a.@@@.c')).toBe(false)
+    expect(unverifiedTfaRequired(`a.${Buffer.from('{').toString('base64url')}.c`)).toBe(false)
   })
 })

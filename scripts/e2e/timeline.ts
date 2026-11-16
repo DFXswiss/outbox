@@ -40,6 +40,26 @@ export async function findTimelinePosts(request: JsonRequest, runId: string): Pr
   }
 }
 
+/** Texts that appear more than once. Callers still delete every post. */
+export function repeatedTimelineTexts(posts: Array<{ text: string }>): string[] {
+  const counts = new Map<string, number>()
+  for (const post of posts) counts.set(post.text, (counts.get(post.text) ?? 0) + 1)
+  return [...counts].filter(([, count]) => count > 1).map(([text]) => text)
+}
+
+/** Station result for cleanup. An empty duplicate note means no duplicate was seen. */
+export function cleanupTweetsOutcome(
+  duplicateDetail: string,
+  cleanupFailed: boolean
+): { status: 'pass' | 'fail'; detail: string } {
+  if (duplicateDetail !== '' && cleanupFailed) {
+    return { status: 'fail', detail: `${duplicateDetail}; Tweet cleanup failed` }
+  }
+  if (duplicateDetail !== '') return { status: 'fail', detail: duplicateDetail }
+  if (cleanupFailed) return { status: 'fail', detail: 'Tweet cleanup failed' }
+  return { status: 'pass', detail: 'Run tweets deleted' }
+}
+
 /** Attempts every known deletion and only succeeds after an empty verification read. */
 export async function cleanupTimelinePosts(
   read: () => Promise<Array<{ id: string; text: string }>>,

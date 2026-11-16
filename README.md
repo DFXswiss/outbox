@@ -44,12 +44,12 @@ Mail login does **not** elevate Admin. Approvers stay on wallet sign-in.
 
 1. Outbox requests `POST /v1/auth/mail` with a redirect URI pointing to its callback. The mail opens the DFX mail-login page, which calls `GET /v1/auth/mail/redirect?code=…`; its 200 JSON `redirectUrl` is opened by the page.
 2. The callback receives a staff JWT with `tfaRequired`, stores it in a ten-minute pending session, and redirects to `/auth/tfa` without the JWT in the URL. It does not set a working cookie yet.
-3. Every sign-in asks for the current authenticator code. A recent sign-in does not skip this step. Outbox requests `POST /v1/auth/2fa?level=Strict`. A 201 shows the new secret and URI for enrollment. A 409 means the authenticator is already set up and shows only the code field.
-4. Outbox calls `POST /v1/auth/2fa/verify` itself because DFX binds the proof to the caller's IP address. Outbox then calls `GET /v1/auth/introspect/outbox`. The working cookie is issued only after verify returns 201 and introspect returns 200. If introspect returns a server error, the pending session stays and the page says "Please try again." Missing verified staff name is a hard error.
+3. Every email sign-in asks for the current authenticator code. A recent sign-in does not skip this step. Outbox requests `POST /v1/auth/2fa?level=Strict`. A 201 shows the new secret and URI for enrollment. A 409 means the authenticator is already set up and shows only the code field. Wallet sign-in does not ask for a code.
+4. Outbox calls `POST /v1/auth/2fa/verify` itself because DFX binds the proof to the caller's IP address. Outbox then calls `GET /v1/auth/introspect/outbox`. The working cookie is issued only after verify returns 201 and introspect returns 200. Outbox also sets `outbox_tfa`, an HMAC of that cookie's token. A later request accepts a mail token only when both cookies are present. If introspect returns a server error, the pending session stays and the page says "Please try again." Missing verified staff name is a hard error.
 
 **Approver login**
 
-Outbox requests `GET /v1/auth/signMessage`, has the browser wallet sign it, and sends the address and signature to `POST /v1/auth/signIn`. The 201 response contains `accessToken`; Outbox checks `GET /v1/auth/introspect/admin` before issuing the working cookie. API clients may submit an access token to `POST /auth/callback`, which tries admin introspection and then outbox on 403. API clients that `POST /auth/wallet` or `POST /auth/callback` must send an `Origin` whose host matches the Outbox host.
+Outbox requests `GET /v1/auth/signMessage`, has the browser wallet sign it, and sends the address and signature to `POST /v1/auth/signIn`. The 201 response contains `accessToken`; Outbox checks `GET /v1/auth/introspect/admin` before issuing the working cookie. API clients may submit a wallet or admin access token to `POST /auth/callback`, which tries admin introspection and then outbox on 403. Mail tokens (`tfaRequired`) are rejected before introspection. API clients that `POST /auth/wallet` or `POST /auth/callback` must send an `Origin` whose host matches the Outbox host.
 
 Browser/SSR uses the cookie. Outbox always sends `Authorization: Bearer` to the DFX API. API routes accept cookie **or** Bearer.
 
@@ -176,7 +176,7 @@ Channel status: `pending | in-flight | sent | failed | uncertain`. `PublishResul
 
 ### Brand pack
 
-Phase 1: **one** brand, X only: **21 gifts**. The brand slug is configuration (`BRAND`), the pack lives at `content/<brand>/` **in the image**. `rules.json` is not part of this repository; the build adds it from a private source. Missing `rules.json` → submit 409 and health `ok: false`.
+Phase 1: **one** brand, X only: **21 gifts**. The brand slug is configuration (`BRAND`), the pack lives at `content/<brand>/` **in the image**. The brand pack `content/<brand>/rules.json` is not part of this repository; the build adds it from a private source. Missing `rules.json` → submit 409 and health `ok: false`.
 
 Blocking: forbidden claims, MiCAR-unsafe wording, provisional parameters without a qualifier, and text over `X_MAX_WEIGHTED_LENGTH` (weighted length as X defines it). No LLM. Pack updates = new image.
 
@@ -234,7 +234,7 @@ Environment variables, read once at start. A missing or invalid required variabl
 | `X_MAX_WEIGHTED_LENGTH` | no | `25000` | Maximum X weighted length; set to `280` for accounts without Premium |
 | `X_API_BASE` | no | `https://api.x.com` | X API base |
 
-A database file from an unreleased earlier version is rejected. Start with a new database file.
+A database file from an older, unsupported version, or from a newer version than this build, is rejected. Start with a new database file.
 
 **Refresh token.** X refresh tokens are treated as single-use: every refresh stores the new pair in `x_credentials` before the access token is used. `X_REFRESH_TOKEN` only seeds that row. The same value on a later start changes nothing; a **different** value replaces the stored token. After a lost rotation (`needs-login` alert), authorize again, set the new refresh token, and restart.
 
@@ -244,7 +244,7 @@ Create the initial token with `npm run x:authorize -- --env /path/to/x.env`. The
 
 ## End-to-end test
 
-The test starts Outbox as a process with a fresh database and uses a local DFX API plus a dedicated X test account. In a checkout of the DFX API containing the Outbox introspection endpoints, run `npm install`, `cp .env.local.example .env`, start PostgreSQL, and run `npm run setup`. Set `DFX_BACKEND_DIR` to that checkout. The harness reads its `.env` and `api.log`; keep both private. The database must be local and `psql` must be installed. `DFX_API_BASE_URL` defaults to `http://localhost:3000`.
+The test starts Outbox as a process with a fresh database and uses a local DFX API plus a dedicated X test account. In a checkout of the DFX API containing the Outbox introspection endpoints, run `npm install`, `cp .env.local.example .env`, start PostgreSQL, and run `npm run setup`. `npm run setup` starts the API and writes its output to `api.log` in that checkout. Set `DFX_BACKEND_DIR` to that checkout. The harness reads that checkout's `.env` and `api.log`; keep both private. The database must be local and `psql` must be installed. `DFX_API_BASE_URL` defaults to `http://localhost:3000`.
 
 The browser-form station uses the handbook's isolated Playwright installation and Chromium. Install them with `npm install --prefix ./_handbook-deps --no-save playwright@1.61.1` and `./_handbook-deps/node_modules/.bin/playwright install chromium`. Missing Playwright or Chromium makes the run exit 3 before starting Outbox.
 
@@ -258,6 +258,7 @@ Allow approximately 10–15 minutes for the five-minute publishing slots. Exit 0
 
 What is not real:
 
+- `scripts/e2e/pack/e2e/rules.json` is a hand-written synthetic pack for the end-to-end run, not the 21 gifts brand pack.
 - The DFX `/mail-login` page is not opened in a browser; its redirect API call is made directly, so a green run does not prove that page works.
 - The setup admin's missing verified name is set directly in local PostgreSQL; a green run does not prove the admin onboarding path supplies it.
 - The approver wallet signs with ethers rather than a browser wallet; a green run does not prove browser-wallet integration.
@@ -283,7 +284,7 @@ Bundles and scheduled_posts store `authoredByUser` + `authoredByAccount` (JWT `u
 |---|---|
 | Stolen JWT | HS256; short TTL; introspect on every authenticated route |
 | Wrong role | `hasRoleAccess`; ACCOUNT token is not enough |
-| Outbox without TOTP | mail-origin `tfaRequired` **and** DFX TFA interceptor 200 (completed TOTP). Claim presence alone is not enough. |
+| Outbox without TOTP | mail-origin `tfaRequired` **and** DFX TFA interceptor 200 (completed TOTP) **and** Outbox cookie `outbox_tfa`. A mail token alone is never enough, including inside the DFX API's 24-hour window. Claim presence alone is not enough. |
 | Publish without approval | no endpoint; no DOM control; tests |
 | Double post on X | no auto-retry after accepted tweet; retry only `failed`; `uncertain` not requeued |
 | Token in logs | denylist |

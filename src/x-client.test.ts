@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { openDatabase, type SqliteDatabase } from './db'
+import { IMAGE_LIMIT } from './image'
 import { createXClient, loadCredentials, seedCredentials } from './x-client'
 
 const NOW = 1_700_000_000_000
@@ -44,6 +45,23 @@ function client(
 }
 
 describe('X publisher client', () => {
+  it.each([
+    ['non-image bytes', Buffer.from('not-an-image')],
+    ['a buffer over the limit', Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(IMAGE_LIMIT)])]
+  ] as const)('rejects %s before upload', async (_label, bytes) => {
+    let requests = 0
+    const x = client(async () => {
+      requests += 1
+      return json({})
+    })
+    const result = await x.postTweet('hello', NOW + 20_000, bytes)
+    expect(result).toEqual({
+      result: { channel: 'x', ok: false, error: 'Image must be a PNG or JPEG up to 5 MB.' },
+      needsLogin: false
+    })
+    expect(requests).toBe(0)
+  })
+
   it.each(['token', 'users', 'upload', 'status', 'tweet'])('records rate limits from the %s endpoint', async (endpoint) => {
     if (endpoint === 'token') db.prepare('UPDATE x_credentials SET accessTokenExpiresAt = NULL WHERE id = 1').run()
     const x = client(async (input) => {

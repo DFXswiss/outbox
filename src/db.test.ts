@@ -5,21 +5,11 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { openDatabase } from './db'
 import { writeAudit } from './audit'
-
-const LEGACY_AUDIT = `CREATE TABLE audit (
-  id TEXT PRIMARY KEY,
-  at INTEGER NOT NULL,
-  event TEXT NOT NULL,
-  bundleId TEXT,
-  entryId TEXT,
-  actorUser TEXT NOT NULL,
-  actorAccount TEXT NOT NULL,
-  reason TEXT
-)`
+import { LEGACY_AUDIT_SQL } from './test-fixtures/legacy-audit'
 
 function writeLegacyAudit(file: string, userVersion: number): void {
   const oldDb = new Database(file)
-  oldDb.exec(LEGACY_AUDIT)
+  oldDb.exec(LEGACY_AUDIT_SQL)
   oldDb.prepare(
     `INSERT INTO audit (id, at, event, actorUser, actorAccount) VALUES (?, ?, ?, ?, ?)`
   ).run('legacy-system', 1, 'published', 'system', 'system')
@@ -73,7 +63,10 @@ describe('schema version', () => {
     reopened.close()
   })
 
-  it.each([0, 2])('rejects an unreleased Outbox file at schema version %s without changing it', (userVersion) => {
+  it.each([
+    [0, 'This database was created by an older, unsupported version of Outbox (schema version 0). Start with a new database file.'],
+    [2, 'This database was created by a newer version of Outbox than this build (schema version 2). Start with a new database file.']
+  ] as const)('rejects schema version %s without changing the file', (userVersion, message) => {
     const dir = mkdtempSync(join(tmpdir(), 'legacy-audit-'))
     tempDirs.push(dir)
     const file = join(dir, 'state.sqlite')
@@ -81,9 +74,7 @@ describe('schema version', () => {
     const before = legacySnapshot(file)
     expect(before.version).toBe(userVersion)
     const bytes = readFileSync(file)
-    expect(() => openDatabase(file)).toThrow(
-      `This database was created by an unreleased version of Outbox (schema version ${userVersion}). Start with a new database file.`
-    )
+    expect(() => openDatabase(file)).toThrow(message)
     expect(existsSync(`${file}-wal`)).toBe(false)
     expect(existsSync(`${file}-shm`)).toBe(false)
     expect(readFileSync(file)).toEqual(bytes)

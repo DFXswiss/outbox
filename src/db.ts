@@ -125,9 +125,12 @@ export function openDatabase(filePath: string) {
   const version = readUserVersion(db)
   if (hasOutboxTable(db) && version !== SCHEMA_VERSION) {
     db.close()
-    throw new Error(
-      `This database was created by an unreleased version of Outbox (schema version ${version}). Start with a new database file.`
-    )
+    const detail = version < SCHEMA_VERSION
+      ? `This database was created by an older, unsupported version of Outbox (schema version ${version}). Start with a new database file.`
+      : version > SCHEMA_VERSION
+        ? `This database was created by a newer version of Outbox than this build (schema version ${version}). Start with a new database file.`
+        : `This database was created by an unreleased version of Outbox (schema version ${version}). Start with a new database file.`
+    throw new Error(detail)
   }
   db.pragma('journal_mode = WAL')
   db.pragma('foreign_keys = ON')

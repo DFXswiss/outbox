@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import { duplicateContentFailure, findMailOtp, preserveDatabaseFiles, saveRefreshToken, scheduledSlot, totp, unexpectedPostStatus } from './helpers'
+import { duplicateContentFailure, findMailOtp, oembedIncludesText, preserveDatabaseFiles, saveRefreshToken, scheduledSlot, totp, unexpectedPostStatus } from './helpers'
 import { parseZurichDateTime } from '../../src/time'
 import { openDatabase } from '../../src/db'
 
@@ -104,5 +104,12 @@ describe('E2E helpers', () => {
     const broken = `[LOCAL DEV] Mail login URL for ${mail}: not a url\n`
     const valid = `[LOCAL DEV] Mail login URL for ${mail}: http://localhost:3000/mail-login?otp=3f0c2a3e-8a7b-4c1d-9e2f-1a2b3c4d5e6f\n`
     expect(findMailOtp(broken + valid, 0, mail)).toBe('3f0c2a3e-8a7b-4c1d-9e2f-1a2b3c4d5e6f')
+  })
+
+  it('matches oEmbed HTML after decoding entities and treating breaks as spaces', () => {
+    // Constructed: not a captured oEmbed document; exercises entity decoding and br handling.
+    const html = '<blockquote><p>Outbox E2E run text&amp;more<br>next</p></blockquote>'
+    expect(oembedIncludesText(html, 'Outbox E2E run text&more next')).toBe(true)
+    expect(oembedIncludesText(html, 'missing phrase')).toBe(false)
   })
 })

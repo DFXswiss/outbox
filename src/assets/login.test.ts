@@ -8,9 +8,7 @@ describe('wallet personal_sign', () => {
   it('hex-encodes the UTF-8 message before personal_sign', async () => {
     const address = '0x1433a4c9eFA0525299B05a6d9f31016Da254c2f2'
     const text = 'ä [loc]_By_signing'
-    const expected = `0x${Buffer.from(text, 'utf8').toString('hex')}`
-    expect(expected.startsWith('0xc3a4')).toBe(true)
-    expect(expected).not.toContain(text)
+    const expected = '0xc3a4205b6c6f635d5f42795f7369676e696e67'
 
     const requests: Array<{ method: string; params?: unknown }> = []
     let click: (() => Promise<void>) | undefined

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { cleanupTimelinePosts, cleanupTweetsAfterStop, findTimelinePosts } from './timeline'
+import { cleanupTimelinePosts, cleanupTweetsAfterStop, cleanupTweetsOutcome, findTimelinePosts, repeatedTimelineTexts } from './timeline'
 
 describe('E2E timeline cleanup', () => {
   it('waits for the publisher to stop before reading and deleting known posts', async () => {
@@ -83,5 +83,29 @@ describe('E2E timeline cleanup', () => {
       return { meta: { result_count: 1 } }
     }
     await expect(findTimelinePosts(request, 'run-id')).rejects.toThrow('Invalid X timeline response')
+  })
+
+  it('reports a timeline text that occurs more than once', () => {
+    expect(repeatedTimelineTexts([
+      { text: 'same' },
+      { text: 'other' },
+      { text: 'same' }
+    ])).toEqual(['same'])
+    expect(repeatedTimelineTexts([{ text: 'only' }, { text: 'other' }])).toEqual([])
+    expect(repeatedTimelineTexts([
+      { text: 'a' },
+      { text: 'b' },
+      { text: 'a' },
+      { text: 'b' }
+    ])).toEqual(['a', 'b'])
+  })
+
+  it.each([
+    ['Timeline text occurred more than once (2)', false, 'fail', 'Timeline text occurred more than once (2)'],
+    ['', true, 'fail', 'Tweet cleanup failed'],
+    ['Timeline text occurred more than once (2)', true, 'fail', 'Timeline text occurred more than once (2); Tweet cleanup failed'],
+    ['', false, 'pass', 'Run tweets deleted']
+  ] as const)('reports cleanup outcome for duplicate %j and cleanup failure %s', (duplicateDetail, cleanupFailed, status, detail) => {
+    expect(cleanupTweetsOutcome(duplicateDetail, cleanupFailed)).toEqual({ status, detail })
   })
 })

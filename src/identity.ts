@@ -63,6 +63,22 @@ export function decodeJwtHs256(
   return { address: rec.address, user: rec.user, account: rec.account, role: rec.role, exp: rec.exp, tfaRequired: rec.tfaRequired }
 }
 
+/**
+ * Reads `tfaRequired` from the middle JWT segment without checking the signature.
+ * Rejection does not need a signature: a forged payload still fails introspection.
+ */
+export function unverifiedTfaRequired(token: string): boolean {
+  const parts = token.split('.')
+  if (parts.length !== 3) return false
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1]!, 'base64url').toString('utf8')) as unknown
+    if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return false
+    return (payload as { tfaRequired?: unknown }).tfaRequired === true
+  } catch {
+    return false
+  }
+}
+
 export function validJwtClaims(claims: ReturnType<typeof decodeJwtHs256>, now = Date.now()): boolean {
   return claims !== null && typeof claims.address === 'string' && claims.address.trim() !== '' &&
     positiveId(claims.user) && positiveId(claims.account) &&

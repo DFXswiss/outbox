@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import Database from 'better-sqlite3'
 import { describe, expect, it } from 'vitest'
+import { LEGACY_AUDIT_SQL } from './test-fixtures/legacy-audit'
 
 describe('application process', () => {
   it('starts under Node ESM and serves healthz', async () => {
@@ -64,24 +65,20 @@ describe('application process', () => {
     }
   }, 25_000)
 
-  it('exits when the database is from an unreleased schema', async () => {
+  async function expectLegacyExit(userVersion: number, message: string): Promise<void> {
     const dir = mkdtempSync(join(tmpdir(), 'outbox-legacy-db-'))
     const file = join(dir, 'outbox.sqlite')
     const legacy = new Database(file)
-    legacy.exec(`CREATE TABLE audit (
-      id TEXT PRIMARY KEY,
-      at INTEGER NOT NULL,
-      event TEXT NOT NULL,
-      actorUser TEXT NOT NULL,
-      actorAccount TEXT NOT NULL
-    )`)
+    legacy.exec(LEGACY_AUDIT_SQL)
     legacy.prepare(
       `INSERT INTO audit (id, at, event, actorUser, actorAccount) VALUES ('legacy', 1, 'published', 'system', 'system')`
     ).run()
+    if (userVersion !== 0) legacy.pragma(`user_version = ${userVersion}`)
     legacy.close()
     let child: ReturnType<typeof spawn> | undefined
     let stdout = ''
     let stderr = ''
+    let timer: ReturnType<typeof setTimeout> | undefined
     try {
       child = spawn(process.execPath, ['--import', 'tsx', 'src/main.ts'], {
         cwd: process.cwd(),
@@ -104,14 +101,23 @@ describe('application process', () => {
       child.stderr!.on('data', (chunk: Buffer) => { stderr += chunk.toString() })
       const closed = once(child, 'close')
       const timeout = new Promise<never>((_resolve, reject) => {
-        setTimeout(() => reject(new Error(`still running\n${stdout}\n${stderr}`)), 15_000)
+        timer = setTimeout(() => reject(new Error(`still running\n${stdout}\n${stderr}`)), 15_000)
       })
       const [code] = await Promise.race([closed, timeout])
       expect(code, stderr).toBe(1)
-      expect(stdout).toContain('This database was created by an unreleased version of Outbox (schema version 0). Start with a new database file.')
+      expect(stdout).toContain(message)
     } finally {
+      if (timer) clearTimeout(timer)
       if (child && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
       rmSync(dir, { recursive: true, force: true })
     }
+  }
+
+  it('exits when the database is from an older unsupported schema', async () => {
+    await expectLegacyExit(0, 'This database was created by an older, unsupported version of Outbox (schema version 0). Start with a new database file.')
+  }, 20_000)
+
+  it('exits when the database is from a newer schema than this build', async () => {
+    await expectLegacyExit(2, 'This database was created by a newer version of Outbox than this build (schema version 2). Start with a new database file.')
   }, 20_000)
 })

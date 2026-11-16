@@ -100,9 +100,10 @@ imageField.addEventListener('change', async () => {
   if (selection !== imageSelection) return
   const png = header.length >= 8 && header[0] === 137 && header[1] === 80 && header[2] === 78 && header[3] === 71 && header[4] === 13 && header[5] === 10 && header[6] === 26 && header[7] === 10
   const jpeg = header.length >= 3 && header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff
-  if (file.size > 5 * 1024 * 1024) imageMessage.textContent = 'This image is larger than 5 MB.'
+  const tooLarge = file.size > 5 * 1024 * 1024
+  if (tooLarge) imageMessage.textContent = 'This image is larger than 5 MB.'
   else if (!png && !jpeg) imageMessage.textContent = 'Choose a PNG or JPEG image.'
-  if (png || jpeg) {
+  if ((png || jpeg) && !tooLarge) {
     objectUrl = URL.createObjectURL(file)
     imagePreview.src = objectUrl
     imagePreview.hidden = false

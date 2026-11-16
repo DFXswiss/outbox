@@ -5,7 +5,7 @@ import {
   type ServerResponse
 } from 'node:http'
 import { readFileSync, readdirSync } from 'node:fs'
-import { randomBytes } from 'node:crypto'
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { z } from 'zod'
@@ -28,7 +28,7 @@ import {
   renderPostsPage,
   renderReviewPage
 } from './html'
-import { decodeJwtHs256, validJwtClaims, hasRoleAccess, type Identity, type Introspect, type Role } from './identity'
+import { decodeJwtHs256, validJwtClaims, hasRoleAccess, unverifiedTfaRequired, type Identity, type Introspect, type Role } from './identity'
 import { IMAGE_LIMIT, imageMime } from './image'
 import { createLog } from './log'
 import { resolveUncertain, retryPost } from './queue'
@@ -52,6 +52,7 @@ export type OutboxServerDeps = {
 }
 
 const COOKIE_NAME = 'outbox'
+const TFA_COOKIE_NAME = 'outbox_tfa'
 const COOKIE_MAX_AGE_SEC = 12 * 60 * 60
 const BODY_LIMIT = 1_000_000
 const MULTIPART_LIMIT = 6 * 1024 * 1024
@@ -143,6 +144,24 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
  */
 export function sessionCookie(token: string): string {
   return `${COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; Max-Age=${COOKIE_MAX_AGE_SEC}; HttpOnly; Secure; SameSite=Strict`
+}
+
+function tfaProof(token: string, secret: string): string {
+  return createHmac('sha256', secret).update('outbox-totp:' + token).digest('base64url')
+}
+
+/** Proof that this exact token passed TOTP on Outbox. Same attributes as the session cookie. */
+export function tfaCookie(token: string, secret: string): string {
+  return `${TFA_COOKIE_NAME}=${encodeURIComponent(tfaProof(token, secret))}; Path=/; Max-Age=${COOKIE_MAX_AGE_SEC}; HttpOnly; Secure; SameSite=Strict`
+}
+
+function tfaProofMatches(req: IncomingMessage, token: string, secret: string): boolean {
+  const presented = readCookie(req, TFA_COOKIE_NAME)
+  if (presented === null) return false
+  const actual = Buffer.from(presented)
+  const expected = Buffer.from(tfaProof(token, secret))
+  if (actual.length !== expected.length) return false
+  return timingSafeEqual(actual, expected)
 }
 
 function readCookie(req: IncomingMessage, name: string): string | null {
@@ -345,6 +364,17 @@ export function createOutboxServer(deps: OutboxServerDeps): Server {
   > {
     const presented = tokenFromRequest(req)
     if (presented === null) return { ok: false, status: 401 }
+    if (unverifiedTfaRequired(presented.token)) {
+      const secret = deps.jwtSecret
+      if (
+        presented.via !== 'cookie' ||
+        typeof secret !== 'string' ||
+        secret === '' ||
+        !tfaProofMatches(req, presented.token, secret)
+      ) {
+        return { ok: false, status: 401 }
+      }
+    }
     const result = await deps.introspect(presented.token, role)
     if (!result.ok) return { ok: false, status: result.status }
     if (!hasRoleAccess(role, result.role)) return { ok: false, status: 403 }
@@ -398,7 +428,7 @@ export function createOutboxServer(deps: OutboxServerDeps): Server {
     const method = req.method ?? 'GET'
     log(`${method} ${pathname}`)
 
-    const redirect = (path: string, cookie?: string) => send(res, 302, '', { location: path, ...(cookie ? { 'set-cookie': cookie } : {}) })
+    const redirect = (path: string, cookie?: string | string[]) => send(res, 302, '', { location: path, ...(cookie ? { 'set-cookie': cookie } : {}) })
     const pendingCookie = (id: string, maxAge = 600) => `outbox_pending=${encodeURIComponent(id)}; Path=/auth; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${publicUrl.startsWith('https:') ? '; Secure' : ''}`
     const pending = () => {
       deps.db.prepare('DELETE FROM auth_pending WHERE createdAt <= ?').run(now() - 600_000)
@@ -420,9 +450,14 @@ export function createOutboxServer(deps: OutboxServerDeps): Server {
         send(res, 403, renderPlainPage('Sign-in not possible', detail), { 'content-type': 'text/html; charset=utf-8', 'set-cookie': pendingCookie('', 0) })
         return
       }
+      const secret = deps.jwtSecret
+      if (typeof secret !== 'string' || secret === '') {
+        sendHtml(res, 503, renderPlainPage('Sign-in not possible', 'Sign-in is not configured.'))
+        return
+      }
       const deleted = deps.db.prepare('DELETE FROM auth_pending WHERE id = ? AND createdAt > ?').run(item.id, now() - 600_000)
       if (deleted.changes !== 1) { sendHtml(res, 401, renderPlainPage('Sign-in not possible', 'Please sign in again.')); return }
-      send(res, 302, '', { location: '/', 'set-cookie': [sessionCookie(item.token), pendingCookie('', 0)] })
+      send(res, 302, '', { location: '/', 'set-cookie': [sessionCookie(item.token), tfaCookie(item.token, secret), pendingCookie('', 0)] })
     }
 
     if (method === 'GET' && pathname === '/assets/login.js') {
@@ -436,6 +471,10 @@ export function createOutboxServer(deps: OutboxServerDeps): Server {
       return
     }
     if (method === 'POST' && pathname === '/auth/mail') {
+      if (typeof deps.jwtSecret !== 'string' || deps.jwtSecret === '') {
+        sendHtml(res, 503, renderPlainPage('Sign-in not possible', 'Email sign-in is not configured.'))
+        return
+      }
       const parsed = await parseFields(req)
       if (!parsed.ok || !parsed.fields.mail) { sendHtml(res, 400, renderPlainPage('Sign-in not possible', 'Enter an email address.')); return }
       try {
@@ -466,6 +505,7 @@ export function createOutboxServer(deps: OutboxServerDeps): Server {
           const code = parsed.ok ? parsed.fields.code ?? '' : ''
           if (!/^[0-9]{6}$/.test(code)) { sendHtml(res, 400, renderTfaPage({ error: 'Enter a six-digit code.' })); return }
           const verified = await upstreamRequest('/v1/auth/2fa/verify', { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ token: code }) })
+          if (verified.status >= 500 || verified.status === 429) { sendHtml(res, 502, renderTfaPage({ error: 'Please try again later.' })); return }
           if (verified.status !== 201) { sendHtml(res, 400, renderTfaPage({ error: 'Invalid code. Please try again.' })); return }
           await finishPending(item)
           return
@@ -504,6 +544,10 @@ export function createOutboxServer(deps: OutboxServerDeps): Server {
           token = body.accessToken
         }
         if (!token) { sendJson(res, 400, { ok: false }); return }
+        if (pathname === '/auth/callback' && unverifiedTfaRequired(token)) {
+          sendJson(res, 403, { ok: false, reason: 'totp-required' })
+          return
+        }
         let result = await deps.introspect(token, 'ADMIN')
         if (result.ok && !hasRoleAccess('ADMIN', result.role)) result = { ok: false, status: 403 }
         if (!result.ok && result.status === 403 && pathname === '/auth/callback') result = await deps.introspect(token, 'OUTBOX')
@@ -512,7 +556,13 @@ export function createOutboxServer(deps: OutboxServerDeps): Server {
       } catch { sendJson(res, 502, { ok: false }); }
       return
     }
-    if (method === 'POST' && pathname === '/auth/logout') { redirect('/login', `${COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict`); return }
+    if (method === 'POST' && pathname === '/auth/logout') {
+      redirect('/login', [
+        `${COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict`,
+        `${TFA_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict`
+      ])
+      return
+    }
 
     const fontRoute = /^\/assets\/fonts\/([^/]+)$/.exec(pathname)
     if (method === 'GET' && fontRoute && fontNames.has(fontRoute[1]!)) {
@@ -753,6 +803,10 @@ export function createOutboxServer(deps: OutboxServerDeps): Server {
         return
       }
       const text = parsed.fields.text ?? ''
+      if (text.trim() === '') {
+        fail(res, req, pathname, 400, 'invalid-request', 'Text is required.')
+        return
+      }
       const reviewed = reviewText(deps.packRoot, brand, text, deps.xMaxWeightedLength)
       if (!reviewed.ok) {
         sendJson(res, 409, { ok: false, reason: 'missing-pack', detail: 'Review pack is missing.' })

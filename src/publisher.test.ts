@@ -85,6 +85,31 @@ function status(postId: string): string {
 }
 
 describe('serial publisher', () => {
+  it('logs an active rate limit during the probe and does not raise a failed alert', async () => {
+    const reset = NOW + 60_000
+    const alerts: Alert[] = []
+    const logs: string[] = []
+    const publisher = createPublisher({
+      db,
+      x: {
+        probe: async () => 'ok',
+        rateLimitUntil: () => reset,
+        postTweet: async () => {
+          throw new Error('postTweet was called')
+        }
+      },
+      alert: (alert) => alerts.push(alert),
+      log: (line) => logs.push(line),
+      now: () => clock.now,
+      intervalMs: 1_000_000
+    })
+    await publisher.start()
+    expect(alerts.some((item) => item.kind === 'failed')).toBe(false)
+    expect(logs).toContain(`X rate limit resets at ${new Date(reset).toISOString()}`)
+    expect(publisher.probeState()).toBe('bad')
+    await publisher.stop()
+  })
+
   it('does not claim another post until the X rate limit has reset', async () => {
     const first = approve('first due', NOW - 1)
     const second = approve('second due', NOW)
@@ -381,7 +406,7 @@ describe('serial publisher', () => {
     await publisher.stop()
   })
 
-  it('publishes an image post after verifying its stored bytes', async () => {
+  it('sends the stored image bytes to X and records the post as sent', async () => {
     const image = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 1])
     const created = submitSubmission(db, {
       text: 'image copy',
@@ -417,6 +442,43 @@ describe('serial publisher', () => {
     await publisher.tick()
     expect(sends).toBe(1)
     expect(status(post.id)).toBe('sent')
+    await publisher.stop()
+  })
+
+  it('fails the post when stored image bytes change after approval', async () => {
+    const image = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 1])
+    const created = submitSubmission(db, {
+      text: 'image copy',
+      scheduledAt: NOW,
+      imageBytes: image,
+      checks: { blocking: [] },
+      actor: ACTOR,
+      now: SETUP_NOW
+    })
+    if (!created.ok) throw new Error('submission failed')
+    const decided = decideEntry(db, {
+      entryId: created.entryId,
+      decision: 'approve',
+      comment: null,
+      actor: ADMIN,
+      now: SETUP_NOW
+    })
+    if (!decided.ok) throw new Error('approval failed')
+    const row = db.prepare(
+      'SELECT p.id, e.imageSha256 FROM scheduled_posts p JOIN entries e ON e.id = p.entryId WHERE p.entryId = ?'
+    ).get(created.entryId) as { id: string; imageSha256: string }
+    const other = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 2])
+    db.prepare('UPDATE media SET bytes = ? WHERE sha256 = ?').run(other, row.imageSha256)
+    let sends = 0
+    const { publisher, alerts } = harness(async () => {
+      sends += 1
+      return { result: { channel: 'x', ok: true }, needsLogin: false }
+    })
+    await publisher.start()
+    await publisher.tick()
+    expect(sends).toBe(0)
+    expect(status(row.id)).toBe('failed')
+    expect(alerts).toContainEqual({ kind: 'failed', postId: row.id, detail: 'content changed after approval' })
     await publisher.stop()
   })
 
@@ -565,6 +627,29 @@ describe('serial publisher', () => {
     ])
     expect(status(failed.id)).toBe('failed')
     expect(status(uncertain.id)).toBe('uncertain')
+    await publisher.stop()
+  })
+
+  it('reports a bad probe and a needs-login alert when recording the 401 result throws', async () => {
+    approve('login then throw', NOW)
+    db.exec(`
+      CREATE TRIGGER fail_needs_login
+      BEFORE INSERT ON publish_results
+      WHEN NEW.error = 'HTTP 401'
+      BEGIN
+        SELECT RAISE(ABORT, 'disk full');
+      END
+    `)
+    let sends = 0
+    const { publisher, alerts } = harness(async () => {
+      sends += 1
+      return { result: { channel: 'x', ok: false, error: 'HTTP 401' }, needsLogin: true }
+    })
+    await publisher.start()
+    await publisher.tick()
+    expect(sends).toBe(1)
+    expect(publisher.probeState()).toBe('bad')
+    expect(alerts.some((item) => item.kind === 'needs-login' && item.detail === 'HTTP 401')).toBe(true)
     await publisher.stop()
   })
 

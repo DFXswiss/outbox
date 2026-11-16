@@ -84,6 +84,24 @@ export function preserveDatabaseFiles(dbPath: string): string {
   return directory
 }
 
+/** Decodes oEmbed HTML and reports whether the tweet text contains `expected`. */
+export function oembedIncludesText(html: string, expected: string): boolean {
+  const withBreaks = html.replace(/<br\s*\/?>/gi, '\n')
+  const stripped = withBreaks.replace(/<[^>]*>/g, '')
+  const decoded = stripped
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_match, digits: string) => String.fromCodePoint(Number(digits)))
+    .replace(/&#x([0-9a-f]+);/gi, (_match, hex: string) => String.fromCodePoint(Number.parseInt(hex, 16)))
+    .replace(/&amp;/gi, '&')
+  const normalize = (value: string) => value.replace(/\s+/g, ' ').trim()
+  return normalize(decoded).includes(normalize(expected))
+}
+
 export function scheduledSlot(now: number, offsetSlots = 0): { epoch: number; local: string } {
   let epoch = Math.ceil((now + 60_000) / 300_000) * 300_000 + offsetSlots * 300_000
   const formatter = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/Zurich', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })

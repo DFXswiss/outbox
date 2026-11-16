@@ -7,9 +7,9 @@ import { createRequire } from 'node:module'
 import { deflateSync } from 'node:zlib'
 import Database from 'better-sqlite3'
 import { HDNodeWallet, Wallet } from 'ethers'
-import { duplicateContentFailure, findMailOtp, parseEnv, preserveDatabaseFiles, readPrivateEnv, redactKnownSecrets, saveRefreshToken, scheduledSlot, totp, unexpectedPostStatus } from './helpers'
+import { duplicateContentFailure, findMailOtp, oembedIncludesText, parseEnv, preserveDatabaseFiles, readPrivateEnv, redactKnownSecrets, saveRefreshToken, scheduledSlot, totp, unexpectedPostStatus } from './helpers'
 import { createXProxy } from './x-proxy'
-import { cleanupTweetsAfterStop, findTimelinePosts } from './timeline'
+import { cleanupTweetsAfterStop, cleanupTweetsOutcome, findTimelinePosts, repeatedTimelineTexts } from './timeline'
 
 type Result = 'pass' | 'fail' | 'not-run'
 type Station = { name: string; result: Result; detail: string }
@@ -99,7 +99,7 @@ function cookie(response: Response, name: string): string {
   const found = values.find((value) => value.startsWith(`${name}=`))
   check(found, `${active}: missing ${name} cookie`)
   const part = found.split(';')[0]!
-  if (name === 'outbox') secret(decodeURIComponent(part.slice(name.length + 1)))
+  if (name === 'outbox' || name === 'outbox_tfa') secret(decodeURIComponent(part.slice(name.length + 1)))
   return part
 }
 function headers(session: string): Record<string, string> { return { cookie: session, origin: base, accept: 'application/json' } }
@@ -176,14 +176,14 @@ async function waitStatus(bundleId: string, expected: string, deadline: number):
   }, `Post did not become ${expected} before deadline`)
   return found!
 }
-async function inspectPublic(url: string, image = false): Promise<void> {
+async function inspectPublic(url: string, expectedText: string, image = false): Promise<void> {
   check(/^https:\/\/x\.com\/[A-Za-z0-9_]+\/status\/\d+$/.test(url), 'Invalid public post URL')
   const id = url.split('/').at(-1)!
   tweets.add(id)
   if (!publicUrls.includes(url)) publicUrls.push(url)
   const embed = jsonFields(await jsonResponse(await http(`https://publish.x.com/oembed?url=${encodeURIComponent(url)}`, 200)))
   const embedHtml = embed.html
-  check(typeof embedHtml === 'string' && embedHtml.includes(runId), 'Public oEmbed did not contain the run ID')
+  check(typeof embedHtml === 'string' && oembedIncludesText(embedHtml, expectedText), 'Public oEmbed did not contain the expected text')
   if (image) {
     const access = credentials()?.accessToken
     check(access, 'Missing current X access token')
@@ -245,6 +245,7 @@ async function main(): Promise<void> {
     secret(x.X_CLIENT_SECRET!); secret(x.X_REFRESH_TOKEN!); xHandle = x.X_HANDLE!.replace(/^@/, '')
     if (!/^[A-Za-z0-9_]{1,15}$/.test(xHandle)) throw new NotRun('X handle is invalid')
   } else x = {}
+  if (!existsSync(join(backendDir, 'api.log'))) throw new NotRun('DFX API api.log is missing; start the API with npm run setup')
   record('preconditions', 'pass', hasX ? 'Backend and X configuration present' : 'Backend present; X test account missing')
 
   await station('start Outbox', async () => {
@@ -327,14 +328,13 @@ async function main(): Promise<void> {
     secret(setupSecret)
     const verification = await http(`${base}/auth/tfa`, 302, { method: 'POST', headers: { origin: base, cookie: pending, 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ code: totp(setupSecret, Date.now()) }).toString() })
     check(verification.headers.get('location') === '/', 'TOTP did not complete')
-    authorCookie = cookie(verification, 'outbox')
+    authorCookie = `${cookie(verification, 'outbox')}; ${cookie(verification, 'outbox_tfa')}`
     const me = jsonFields(await jsonResponse(await http(`${base}/api/me`, 200, { headers: headers(authorCookie) })))
     check(me.role === 'OUTBOX' && me.user === composerIdentity.user && me.account === composerIdentity.account, 'Composer identity does not match backend')
     const reused = await http(`${base}/auth/tfa`, 302, { headers: { cookie: pending } })
     check(reused.headers.get('location') === '/login', 'Pending session was reusable')
   })
 
-  let aSlot!: ReturnType<typeof scheduledSlot>
   const ids: string[] = []
   await station('browser forms', async () => {
     const browser = await playwright.chromium.launch({ headless: true })
@@ -350,8 +350,8 @@ async function main(): Promise<void> {
       ])
       check(mailResponse?.status() === 200 && (await page.locator('body').innerText()).includes('Open the link in the email to continue'), 'Browser email form failed')
 
-      aSlot = scheduledSlot(Date.now())
-      const created = await postJson('/api/submit', authorCookie, { text: `Outbox E2E ${runId} rejected`, scheduledAt: aSlot.local })
+      const rejectedSlot = scheduledSlot(Date.now())
+      const created = await postJson('/api/submit', authorCookie, { text: `Outbox E2E ${runId} rejected`, scheduledAt: rejectedSlot.local })
       const createdId = created.bundleId
       check(typeof createdId === 'string', 'Browser review submission did not return a bundle ID')
       ids[4] = createdId
@@ -368,6 +368,7 @@ async function main(): Promise<void> {
       check(rejected?.state === 'rejected' && rejected.decisionComment === 'E2E rejection', 'Browser rejection was not recorded')
     } finally { await browser.close() }
   })
+  const aSlot = scheduledSlot(Date.now())
   const cSlot = scheduledSlot(aSlot.epoch - 60_000, 1)
   const dSlot = scheduledSlot(cSlot.epoch - 60_000, 1)
   await station('compose and decide', async () => {
@@ -398,8 +399,8 @@ async function main(): Promise<void> {
     const first = await waitStatus(ids[0]!, 'sent', aSlot.epoch + 120_000)
     const second = await waitStatus(ids[1]!, 'sent', aSlot.epoch + 120_000)
     check(first.channel?.url && second.channel?.url, 'Published URL missing')
-    await inspectPublic(first.channel.url)
-    await inspectPublic(second.channel.url, true)
+    await inspectPublic(first.channel.url, textA)
+    await inspectPublic(second.channel.url, textB, true)
   })
   await station('retry duplicate', async () => {
     const duplicate = await waitStatus(ids[2]!, 'failed', cSlot.epoch + 120_000)
@@ -420,7 +421,7 @@ async function main(): Promise<void> {
     await postJson(`/api/posts/${duplicate.channel.postId}/retry`, adminCookie, {})
     const retried = await waitStatus(ids[2]!, 'sent', Date.now() + 120_000)
     check(retried.channel?.url, 'Retried post URL missing')
-    await inspectPublic(retried.channel.url)
+    await inspectPublic(retried.channel.url, textA)
     return `X rejected the duplicate: ${redactKnownSecrets(storedError, secrets)}`
   })
   await station('resolve uncertain', async () => {
@@ -432,7 +433,9 @@ async function main(): Promise<void> {
     await postJson(`/api/posts/${uncertain.channel.postId}/resolve-uncertain`, adminCookie, { resolution: 'sent', url })
     const resolved = await waitStatus(ids[3]!, 'sent', Date.now() + 10_000)
     check(resolved.channel?.url === url, 'Resolved URL differs from X response')
-    await inspectPublic(url)
+    await inspectPublic(url, textD)
+    const matches = (await timelinePosts()).filter((post) => post.text.includes(textD))
+    check(matches.length === 1, `Expected exactly one public post for the resolved text, found ${matches.length}`)
   })
 }
 
@@ -457,9 +460,12 @@ try { await main() } catch (error) {
       if (!publicUrls.includes(url)) publicUrls.push(url)
     }
     active = 'cleanup tweets'
+    let duplicateDetail = ''
     try {
       await cleanupTweetsAfterStop(stopOutbox, async () => {
         const posts = await timelinePosts()
+        const repeated = repeatedTimelineTexts(posts)
+        if (repeated.length > 0 && duplicateDetail === '') duplicateDetail = `Timeline text occurred more than once (${repeated.length})`
         for (const post of posts) {
           const url = `https://x.com/${xHandle}/status/${post.id}`
           if (!publicUrls.includes(url)) publicUrls.push(url)
@@ -467,8 +473,9 @@ try { await main() } catch (error) {
         return posts
       }, deleteTweet, tweets)
     } catch { cleanupFailed = true }
-    if (cleanupFailed) { exitCode = 1; record(active, 'fail', 'Tweet cleanup failed') }
-    else record(active, 'pass', 'Run tweets deleted')
+    const outcome = cleanupTweetsOutcome(duplicateDetail, cleanupFailed)
+    if (outcome.status === 'fail') exitCode = 1
+    record(active, outcome.status, outcome.detail)
   }
   await stopOutbox()
   if (proxy?.server.listening) await new Promise<void>((resolvePromise) => proxy!.server.close(() => resolvePromise()))
