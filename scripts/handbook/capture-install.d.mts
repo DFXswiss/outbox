@@ -9,5 +9,5 @@ export function installCapture(options: {
   stagedFiles: StagedFile[]
   metadataSource: string
   metadataDestination: string
-  fileSystem?: Pick<typeof fs, 'copyFileSync' | 'existsSync' |'mkdirSync' | 'renameSync' | 'rmSync'>
+  fileSystem?: Pick<typeof fs, 'copyFileSync' | 'existsSync' | 'mkdirSync' | 'renameSync' | 'rmSync'>
 }): void
