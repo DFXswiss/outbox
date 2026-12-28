@@ -139,7 +139,8 @@ export function createHttpIntrospect(options: HttpIntrospectOptions): Introspect
         const code = body && typeof body === 'object' ? (body as Record<string, unknown>).code : undefined
         return { ok: false, status: 403, reason: code === 'TFA_REQUIRED' ? 'tfa-required' : code === 'STAFF_KYC_REQUIRED' ? 'staff-kyc-required' : 'forbidden' }
       }
-      return { ok: false, status: response.status === 0 ? 502 : response.status }
+      // Only these say something about the caller; any other status is an upstream fault.
+      return { ok: false, status: response.status === 401 || response.status === 429 ? response.status : 502 }
     }
 
     let body: unknown

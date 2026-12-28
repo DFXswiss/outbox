@@ -1177,7 +1177,10 @@ export function createOutboxServer(deps: OutboxServerDeps): Server {
   }
 
   return createServer((req, res) => {
-    handle(req, res).catch(() => {
+    handle(req, res).catch((error: unknown) => {
+      const path = (req.url ?? '/').split('?')[0]
+      const detail = error instanceof Error ? `${error.name}: ${error.message}` : 'unknown error'
+      log(`${req.method ?? 'GET'} ${path} failed: ${detail.replace(/\s+/g, ' ')}`)
       if (res.headersSent) {
         res.end()
         return

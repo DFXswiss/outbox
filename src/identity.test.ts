@@ -59,6 +59,20 @@ describe('createHttpIntrospect', () => {
     const introspect = createHttpIntrospect({ baseUrl: 'https://identity.invalid', fetch: async () => new Response(JSON.stringify(body), { status: 403 }) })
     await expect(introspect('token', 'OUTBOX')).resolves.toEqual({ ok: false, status: 403, reason })
   })
+
+  it.each([
+    [401, 401],
+    [429, 429],
+    [201, 502],
+    [302, 502],
+    [404, 502],
+    [500, 502],
+    [503, 502]
+  ])('maps introspection status %i to %i', async (upstream, status) => {
+    const introspect = createHttpIntrospect({ baseUrl: 'https://identity.invalid', fetch: async () => new Response('{}', { status: upstream }) })
+    await expect(introspect('token', 'OUTBOX')).resolves.toEqual({ ok: false, status })
+  })
+
   it('returns the identity when the response agrees with the verified claims', async () => {
     const fetch = vi.fn(async () => response(introspectionBody))
     const introspect = createHttpIntrospect({

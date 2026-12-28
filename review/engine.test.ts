@@ -56,6 +56,24 @@ describe('loadTopicRules', () => {
   it('returns null when the topic has no rules file', () => {
     expect(loadTopicRules(repoRoot, 'no-such-topic')).toBeNull()
   })
+
+  it.each(['forbiddenClaims', 'provisionalParameters', 'micarUnsafe'])(
+    'refuses to load a pack with an invalid regular expression in %s',
+    (field) => {
+      const root = mkdtempSync(join(tmpdir(), 'outbox-rules-'))
+      try {
+        const topic = 'fixture-topic'
+        mkdirSync(join(root, 'content', topic), { recursive: true })
+        writeFileSync(
+          join(root, 'content', topic, 'rules.json'),
+          JSON.stringify({ topic, forbiddenClaims: [], [field]: ['valid', '(unclosed'] })
+        )
+        expect(() => loadTopicRules(root, topic)).toThrow('Invalid regular expression')
+      } finally {
+        rmSync(root, { recursive: true, force: true })
+      }
+    }
+  )
 })
 
 describe('TopicRulesSchema defaults', () => {

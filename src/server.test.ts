@@ -132,6 +132,7 @@ function closeServer(server: Server): Promise<void> {
 async function start(
   opts: {
     pack?: boolean
+    forbiddenClaims?: string[]
     jwtSecret?: string
     probeX?: () => 'ok' | 'bad'
     introspect?: Introspect
@@ -158,7 +159,7 @@ async function start(
       JSON.stringify({
         topic: 'dfx',
         maxEmoji: 0,
-        forbiddenClaims: ['\\btrustless\\b'],
+        forbiddenClaims: opts.forbiddenClaims ?? ['\\btrustless\\b'],
         micarUnsafe: [],
         provisionalParameters: []
       })
@@ -913,6 +914,17 @@ describe('POST /api/submit', () => {
       queueRunning: false,
       probes: { x: 'bad', jwt: 'ok' }
     })
+  })
+
+  it('treats a pack with an invalid regular expression like a missing pack', async () => {
+    // X and JWT are fine here, so only the pack can turn health to false.
+    const h = await start({ forbiddenClaims: ['(unclosed'], probeX: () => 'ok' })
+    const res = await submitJson(h.port, TOKEN_A, { text: CLEAN, scheduledAt: FUTURE_LOCAL })
+    expect(res.status).toBe(409)
+    expect(res.json).toMatchObject({ ok: false, reason: 'missing-pack' })
+    expect(entryCount(h.db)).toBe(0)
+    const health = await call(h.port, '/healthz')
+    expect(health.json).toMatchObject({ ok: false, probes: { x: 'ok', jwt: 'ok' } })
   })
 
   it('does not present a missing pack as an empty review result', async () => {
@@ -2031,6 +2043,20 @@ describe('unreadable cookie', () => {
     expect(res.status).toBe(302)
     expect(res.location).toBe('/login')
     expect(res.text).not.toContain('Internal error.')
+  })
+
+  it('logs an unexpected error on one redacted line and shows the caller no detail', async () => {
+    const h = await start({
+      introspect: async () => {
+        throw new Error(`lookup broke\nfor Bearer ${SEKRIT_BEARER}`)
+      }
+    })
+    const res = await call(h.port, '/api/posts', { token: TOKEN_A })
+    expect(res.status).toBe(500)
+    expect(res.text).toContain('Internal error.')
+    expect(res.text).not.toContain('lookup broke')
+    expect(h.logs).toContain('GET /api/posts failed: Error: lookup broke for Bearer ***')
+    expect(h.logs.join('\n')).not.toContain(SEKRIT_BEARER)
   })
 })
 
