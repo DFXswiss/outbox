@@ -87,7 +87,7 @@ Node 22, no frontend bundler. SQLite WAL on durable storage.
 - X only.
 - Preview: text, optional image, character count, X pay-per-use cost hint (post 0.015 USD, post with URL 0.200 USD).
 - Blocking review → submit 409.
-- Submit creates an atomic bundle (text + image + time) and notifies approvers (no secrets in the URL).
+- Submit creates an atomic bundle (text + image + time) and an audit row. Phase 1 sends no notification; approvers see submitted posts on the Posts page.
 - **No** “Publish now” / “Schedule” control without approval.
 - Identity only from the JWT.
 
@@ -168,7 +168,7 @@ Channel status: `pending | in-flight | sent | failed | uncertain`. `PublishResul
 - OAuth 2.0 user token against `api.x.com`.
 - Scopes: `tweet.read`, `tweet.write`, `users.read`, `offline.access`, and `media.write` for media upload.
 - One-shot `POST /2/media/upload` (`media_category=tweet_image`) before `POST /2/tweets`; when `processing_info` is present, poll `GET /2/media/upload?command=STATUS` no sooner than one second later until `succeeded`. A `failed` or unknown state or deadline ends as `failed` before the tweet. Refresh uses `POST /2/oauth2/token`.
-- One refresh on HTTP 401, never a second. Failed refresh **after dispatch** (tweet call already sent) → CAS `in-flight → uncertain` plus `needs-login` alert, no loop. Failed refresh **before dispatch** → `failed` (retry allowed).
+- One refresh on HTTP 401, never a second. Failed refresh **after dispatch** (tweet call already sent) → CAS `in-flight → uncertain`, no loop. Failed refresh **before dispatch** → `failed` (retry allowed). Every failed refresh pauses the queue until a later probe is ok. The `needs-login` alert is raised only when X refuses the refresh; a network failure, HTTP 429 or a 5xx does not raise it. If X refuses the refresh in a later probe, the alert follows then.
 - Any media upload failure occurs before the tweet request, so it is `failed` and no tweet request is sent.
 - No auto-retry after an accepted `POST /2/tweets`.
 - Boot probe: `GET /2/users/me` username, strip a leading `@` on **both** sides, compare to configured handle. Mismatch → `probes.x=bad`, no send.
@@ -190,7 +190,7 @@ Blocking: forbidden claims, MiCAR-unsafe wording, provisional parameters without
 { "ok": bool, "queueRunning": bool, "probes": { "x": "ok"|"bad", "jwt": "ok"|"bad" } }
 ```
 
-`ok` is true only when every probe is ok. `x=bad`: no successful users/me probe yet (also while the service starts), the probe failed or the handle does not match, a refresh needed a new login, or a rate limit reported by X has not expired (`x-rate-limit-reset`). While that rate limit has not expired, no further post is claimed. `jwt=bad` only when the JWT secret is unset (not a drift detector).
+`ok` is true only when every probe is ok. `x=bad`: no successful users/me probe yet (also while the service starts), the probe failed or the handle does not match, a token refresh failed, X still answered 401 after a refresh, or a rate limit reported by X has not expired (`x-rate-limit-reset`). While that rate limit has not expired, no further post is claimed. `jwt=bad` only when the JWT secret is unset (not a drift detector).
 
 | Route | Role | Effect |
 |---|---|---|

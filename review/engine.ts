@@ -60,12 +60,31 @@ export function checkForbiddenClaims(entries: EntryLike[], rules: TopicRules): R
   return findings
 }
 
+const GAP = '[\\s*"“”]+'
+const NEGATION =
+  "(?:not|never|no|nothing|none|neither|nor|without|cannot|hardly|scarcely|barely|\\w+n['’]t)"
+/** May stand directly between the negation and the qualifier, in any number. */
+const FILLER =
+  '(?:a|an|the|any|at all|longer|yet|be|been|being|remain|stay|considered|really|actually|even|just|only|merely|simply)'
+/** Starts a new clause, which ends the reach of a negation. */
+const CLAUSE_BREAK =
+  '(?:but|and|or|only|just|merely|simply|rather|yet|while|whereas|although|though|because|since|if|which|who|that)'
+/** Directly before the qualifier these take it as given: "do not rely on the provisional depth". */
+const DETERMINER = '(?:the|this|these|those|our|its|their|your)'
+const WORD = "[\\p{L}\\p{N}][\\p{L}\\p{N}'’-]*"
+
 /**
- * "not provisional", "no longer provisional", "isn't a provisional", "non-provisional".
- * Only listed filler words may stand between, so "not final but provisional" stays a qualifier.
+ * "not provisional", "no longer provisional", "not currently provisional", "by no means
+ * provisional", "hardly provisional", "non-provisional", "unprovisional". A negation reaches up to
+ * six words ahead within its clause, so "not final but provisional" and "do not rely on the
+ * provisional depth" stay qualifiers. Punctuation also ends the clause.
  */
-const NEGATED_QUALIFIER =
-  /\b(?:(?:not|never|no|nothing|neither|nor|without|cannot|\w+n['’]t)[\s*"“”]+(?:(?:a|an|the|any|at all|longer|yet|be|been|being|remain|stay|considered|really|actually|even|just|only|merely|simply)[\s*"“”]+)*|non[\s-]?)provisional/gi
+const NEGATED_QUALIFIER = new RegExp(
+  `\\b(?:${NEGATION}${GAP}(?:${FILLER}${GAP})*` +
+    `|${NEGATION}${GAP}(?:(?!${CLAUSE_BREAK}\\b|${DETERMINER}${GAP}provisional)${WORD}${GAP}){1,6}?` +
+    '|non[\\s-]?|un)provisional',
+  'giu'
+)
 
 function hasProvisionalQualifier(sentence: string): boolean {
   return /provisional/i.test(sentence.replace(NEGATED_QUALIFIER, ''))

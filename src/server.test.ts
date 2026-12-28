@@ -1,13 +1,14 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createHmac } from 'node:crypto'
 import type { Server } from 'node:http'
+import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import { openDatabase, type SqliteDatabase } from './db'
 import { submitSubmission } from './entries'
-import { imageSha256 } from './content-hash'
+import { contentHash, imageSha256 } from './content-hash'
 import { createHttpIntrospect, type Identity, type Introspect } from './identity'
 import {
   createOutboxServer,
@@ -776,6 +777,69 @@ describe('POST /api/submit', () => {
     expect(otherSha).not.toBe(firstSha)
     expect(h.db.prepare('SELECT COUNT(*) AS n FROM media').get()).toEqual({ n: 2 })
     expect(h.db.prepare('SELECT mime FROM media WHERE sha256 = ?').get(firstSha)).toEqual({ mime: 'image/png' })
+  })
+
+  it.each(['multipart', 'urlencoded', 'json'])('stores CRLF line breaks of a %s body as LF, as the live check counts them', async (kind) => {
+    const h = await start({ xMaxWeightedLength: 5 })
+    const fields = { text: 'a\r\nb\r\nc', scheduledAt: FUTURE_LOCAL }
+    const boundary = 'outbox-test-boundary'
+    const bodies: Record<string, { type: string; body: string }> = {
+      multipart: {
+        type: `multipart/form-data; boundary=${boundary}`,
+        body: Object.entries(fields)
+          .map(([name, value]) => `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`)
+          .join('') + `--${boundary}--\r\n`
+      },
+      urlencoded: { type: 'application/x-www-form-urlencoded', body: new URLSearchParams(fields).toString() },
+      json: { type: 'application/json', body: JSON.stringify(fields) }
+    }
+    const send = (path: string) => call(h.port, path, {
+      method: 'POST', token: TOKEN_A,
+      headers: { accept: 'application/json', 'content-type': bodies[kind]!.type },
+      body: bodies[kind]!.body
+    })
+
+    expect((await send('/api/review')).json).toMatchObject({ ok: true, blocking: [], charCount: 5 })
+    expect((await send('/api/submit')).status).toBe(kind === 'urlencoded' ? 303 : 200)
+    expect(h.db.prepare('SELECT text, contentHash FROM entries').all()).toEqual([
+      { text: 'a\nb\nc', contentHash: contentHash('a\nb\nc', SUMMER_EPOCH, null) }
+    ])
+  })
+
+  /** Sends the whole body at once over a raw socket and returns everything the server answers. */
+  function sendRaw(port: number, headers: string[], body: Buffer): Promise<string> {
+    return new Promise((resolve) => {
+      let answer = ''
+      const socket = connect(port, '127.0.0.1', () => {
+        socket.write([
+          'POST /api/submit HTTP/1.1', 'Host: 127.0.0.1', 'Connection: close', 'Accept: application/json',
+          `Content-Length: ${body.length}`, ...headers, '', ''
+        ].join('\r\n'))
+        socket.write(body)
+      })
+      socket.on('data', (chunk) => { answer += chunk.toString('utf8') })
+      socket.on('error', () => { answer += '[reset]' })
+      socket.on('close', () => resolve(answer))
+    })
+  }
+
+  it.each([
+    { label: 'JSON', type: 'application/json', mebibytes: 3, token: true, expected: 413 },
+    { label: 'multipart', type: 'multipart/form-data; boundary=x', mebibytes: 12, token: true, expected: 413 },
+    { label: 'unauthenticated JSON', type: 'application/json', mebibytes: 3, token: false, expected: 401 }
+  ])('answers an oversized $label body with $expected instead of a connection reset', async ({ type, mebibytes, token, expected }) => {
+    const h = await start()
+    const headers = [`Content-Type: ${type}`, ...(token ? [`Authorization: Bearer ${TOKEN_A}`] : [])]
+    const answer = await sendRaw(h.port, headers, Buffer.alloc(mebibytes * 1024 * 1024, 'x'))
+    expect(answer.slice(0, 12)).toBe(`HTTP/1.1 ${expected}`)
+    expect(answer).not.toContain('[reset]')
+  })
+
+  it('cuts the connection when an oversized body does not end', async () => {
+    const h = await start()
+    const headers = ['Content-Type: application/json', `Authorization: Bearer ${TOKEN_A}`]
+    const answer = await sendRaw(h.port, headers, Buffer.alloc(24 * 1024 * 1024, 'x'))
+    expect(answer).not.toContain('HTTP/1.1')
   })
 
   it('rejects multipart text fields larger than the body limit', async () => {

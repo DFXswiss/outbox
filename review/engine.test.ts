@@ -174,7 +174,13 @@ describe('checkProvisionalQualifier', () => {
     'The confirmation depth of 2016 blocks isn’t provisional.',
     'The confirmation depth of 2016 blocks was never provisional.',
     'The non-provisional confirmation depth is 2016 blocks.',
-    'The confirmation depth of 2016 blocks is NOT *provisional*.'
+    'The confirmation depth of 2016 blocks is NOT *provisional*.',
+    'The confirmation depth of 2016 blocks is not currently provisional.',
+    'The confirmation depth of 2016 blocks is by no means provisional.',
+    'The confirmation depth of 2016 blocks is hardly provisional.',
+    'The confirmation depth of 2016 blocks is unprovisional.',
+    'The confirmation depth of 2016 blocks is not in any sense provisional.',
+    'Nothing about the 2016 blocks is provisional.'
   ])('does not accept a negated qualifier: %s', (text) => {
     expect(checkProvisionalQualifier([entry('negated', text)], topicRules)).toEqual({
       missing: ['negated'],
@@ -186,7 +192,9 @@ describe('checkProvisionalQualifier', () => {
     'The confirmation depth of 2016 blocks is not final but provisional.',
     'The confirmation depth of 2016 blocks is not final, only provisional.',
     'Do not rely on the provisional confirmation depth of 2016 blocks.',
-    'Fees are not provisional, but the provisional confirmation depth is 2016 blocks.'
+    'Fees are not provisional, but the provisional confirmation depth is 2016 blocks.',
+    'The confirmation depth of 2016 blocks is not yet final and provisional.',
+    'The confirmation depth is not final – provisional 2016 blocks.'
   ])('accepts a qualifier when the negation belongs to something else: %s', (text) => {
     expect(checkProvisionalQualifier([entry('qualified', text)], topicRules)).toEqual({
       missing: [],

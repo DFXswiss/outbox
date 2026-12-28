@@ -150,12 +150,30 @@ function safeError(error: unknown): string {
   return 'Network request failed'
 }
 
+/** X refused the login, or there is nothing to log in with: only a new authorization helps. */
+class LoginRequiredError extends Error {}
+
+export type PostOutcome = {
+  result: PublishResult
+  /** A person has to authorize again. */
+  needsLogin: boolean
+  /** The token refresh got no usable answer (network failure, 429, 5xx); it may work later. */
+  refreshFailed?: boolean
+}
+
+function refreshOutcome(error: unknown): { needsLogin: boolean; refreshFailed?: boolean } {
+  return error instanceof LoginRequiredError
+    ? { needsLogin: true }
+    : { needsLogin: false, refreshFailed: true }
+}
+
 export function createXClient(options: XClientOptions) {
   const fetchImpl = options.fetch ?? fetch
   const now = options.now ?? (() => Date.now())
   const root = (options.apiBase ?? 'https://api.x.com').replace(/\/$/, '')
   let refreshFlight: Promise<string> | null = null
   let rateLimitReset = 0
+  let loginRequired = false
 
   async function request(
     url: string,
@@ -191,7 +209,7 @@ export function createXClient(options: XClientOptions) {
     refreshFlight = (async () => {
       const current = loadCredentials(options.db)
       if (!current) {
-        throw new Error('Refresh credentials unavailable')
+        throw new LoginRequiredError('Refresh credentials unavailable')
       }
       const form = new URLSearchParams({
         grant_type: 'refresh_token',
@@ -224,7 +242,7 @@ export function createXClient(options: XClientOptions) {
         typeof (body as Record<string, unknown>).access_token !== 'string' ||
         (body as Record<string, unknown>).access_token === ''
       ) {
-        throw new Error(errorDetail(
+        const detail = errorDetail(
           response.status,
           body,
           credentialSecrets(
@@ -233,7 +251,9 @@ export function createXClient(options: XClientOptions) {
             options.clientId,
             options.clientSecret
           )
-        ))
+        )
+        const refused = response.status < 500 && response.status !== 429
+        throw refused ? new LoginRequiredError(detail) : new Error(detail)
       }
       const record = body as Record<string, unknown>
       const accessToken = record.access_token as string
@@ -253,7 +273,12 @@ export function createXClient(options: XClientOptions) {
       return accessToken
     })()
     try {
-      return await refreshFlight
+      const token = await refreshFlight
+      loginRequired = false
+      return token
+    } catch (error) {
+      loginRequired = error instanceof LoginRequiredError
+      throw error
     } finally {
       refreshFlight = null
     }
@@ -318,20 +343,20 @@ export function createXClient(options: XClientOptions) {
     text: string,
     deadlineMs: number,
     imageBytes?: Buffer | Uint8Array | null
-  ): Promise<{ result: PublishResult; needsLogin: boolean }> {
+  ): Promise<PostOutcome> {
     let token: string
     try {
       token = await ensureAccessToken(deadlineMs)
     } catch (error) {
       return {
         result: { channel: 'x', ok: false, error: safeError(error) },
-        needsLogin: true
+        ...refreshOutcome(error)
       }
     }
 
     let refreshUsed = false
     const refreshAfter401 = async (): Promise<{ ok: true } | { ok: false; error: unknown }> => {
-      if (refreshUsed) return { ok: false, error: new Error('Refresh already used') }
+      if (refreshUsed) return { ok: false, error: new LoginRequiredError('Refresh already used') }
       refreshUsed = true
       try {
         token = await refresh(deadlineMs)
@@ -365,7 +390,7 @@ export function createXClient(options: XClientOptions) {
         if (response.status === 401) {
           const refreshed = await refreshAfter401()
           if (!refreshed.ok) {
-            return { result: { channel: 'x', ok: false, error: safeError(refreshed.error) }, needsLogin: true }
+            return { result: { channel: 'x', ok: false, error: safeError(refreshed.error) }, ...refreshOutcome(refreshed.error) }
           }
           response = await upload()
         }
@@ -399,7 +424,7 @@ export function createXClient(options: XClientOptions) {
           let statusResponse = await statusRequest()
           if (statusResponse.status === 401) {
             const refreshed = await refreshAfter401()
-            if (!refreshed.ok) return { result: { channel: 'x', ok: false, error: safeError(refreshed.error) }, needsLogin: true }
+            if (!refreshed.ok) return { result: { channel: 'x', ok: false, error: safeError(refreshed.error) }, ...refreshOutcome(refreshed.error) }
             statusResponse = await statusRequest()
           }
           let statusBody: unknown
@@ -465,7 +490,7 @@ export function createXClient(options: XClientOptions) {
             uncertain: true,
             error: safeError(refreshed.error)
           },
-          needsLogin: true
+          ...refreshOutcome(refreshed.error)
         }
       }
       try {
@@ -539,5 +564,12 @@ export function createXClient(options: XClientOptions) {
     return { result: { channel: 'x', ok: false, error }, needsLogin: false }
   }
 
-  return { probe, postTweet, ensureAccessToken, rateLimitUntil: () => rateLimitReset }
+  return {
+    probe,
+    postTweet,
+    ensureAccessToken,
+    rateLimitUntil: () => rateLimitReset,
+    /** Whether X refused the last token refresh. */
+    loginRequired: () => loginRequired
+  }
 }

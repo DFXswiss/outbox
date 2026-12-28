@@ -56,6 +56,7 @@ const TFA_COOKIE_NAME = 'outbox_tfa'
 const COOKIE_MAX_AGE_SEC = 12 * 60 * 60
 const BODY_LIMIT = 1_000_000
 const MULTIPART_LIMIT = 6 * 1024 * 1024
+const DRAIN_LIMIT = 16 * 1024 * 1024
 const ResolveInputSchema = z.object({
   resolution: z.enum(['sent', 'failed']),
   url: z.string().optional()
@@ -222,16 +223,27 @@ function originMatchesHost(req: IncomingMessage): boolean {
   return from === host.toLowerCase()
 }
 
+/**
+ * Returns null for a body over the limit. The rest is read and dropped first: leaving the
+ * stream early destroys the socket, and the client gets a reset instead of the 413.
+ * Beyond DRAIN_LIMIT the connection is cut.
+ */
 async function readBodyBytes(req: IncomingMessage, limit: number): Promise<Buffer | null> {
-  const chunks: Buffer[] = []
+  let chunks: Buffer[] = []
   let total = 0
   for await (const chunk of req) {
     const buf = chunk as Buffer
     total += buf.length
-    if (total > limit) return null
-    chunks.push(buf)
+    if (total > limit + DRAIN_LIMIT) return null
+    if (total > limit) chunks = []
+    else chunks.push(buf)
   }
-  return Buffer.concat(chunks)
+  return total > limit ? null : Buffer.concat(chunks)
+}
+
+/** Browsers send line breaks in form fields as CRLF; the live check counts LF. */
+function postText(fields: Record<string, string>): string {
+  return (fields.text ?? '').replace(/\r\n?/g, '\n')
 }
 
 async function readBody(req: IncomingMessage): Promise<string | null> {
@@ -802,7 +814,7 @@ export function createOutboxServer(deps: OutboxServerDeps): Server {
         fail(res, req, pathname, parsed.status, 'invalid-request', parsed.message)
         return
       }
-      const text = parsed.fields.text ?? ''
+      const text = postText(parsed.fields)
       if (text.trim() === '') {
         fail(res, req, pathname, 400, 'invalid-request', 'Text is required.')
         return
@@ -827,7 +839,7 @@ export function createOutboxServer(deps: OutboxServerDeps): Server {
         fail(res, req, pathname, parsed.status, 'invalid-request', parsed.message)
         return
       }
-      const text = parsed.fields.text ?? ''
+      const text = postText(parsed.fields)
       const timeInput = scheduledInput(parsed.fields)
       const timeFields = timeInput?.values ?? {
         scheduledDate: parsed.fields.scheduledDate ?? parsed.fields.scheduledAt?.slice(0, 10) ?? '',

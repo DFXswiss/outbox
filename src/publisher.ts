@@ -8,17 +8,19 @@ import {
   type ClaimedPost
 } from './queue'
 import type { PublishResult } from './status'
+import type { PostOutcome } from './x-client'
 
 export type PublisherDeps = {
   db: SqliteDatabase
   x: {
     probe(): Promise<'ok' | 'bad'>
     rateLimitUntil?(): number
+    loginRequired?(): boolean
     postTweet(
       text: string,
       deadlineMs: number,
       imageBytes?: Buffer | Uint8Array | null
-    ): Promise<{ result: PublishResult; needsLogin: boolean }>
+    ): Promise<PostOutcome>
   }
   alert: AlertSink
   log: (line: string) => void
@@ -36,6 +38,8 @@ export function createPublisher(deps: PublisherDeps) {
   let active = false
   let state: 'ok' | 'bad' = 'bad'
   let lastProbeAt = Number.NEGATIVE_INFINITY
+  /** Post whose token refresh got no answer from X; a later probe shows whether the login is lost. */
+  let unansweredRefresh: string | null = null
   let interval: ReturnType<typeof setInterval> | null = null
   let tickFlight: Promise<void> | null = null
   let startFlight: Promise<void> | null = null
@@ -61,7 +65,26 @@ export function createPublisher(deps: PublisherDeps) {
     } catch {
       state = 'bad'
     }
+    if (unansweredRefresh !== null) {
+      if (deps.x.loginRequired?.()) {
+        const postId = unansweredRefresh
+        unansweredRefresh = null
+        try {
+          deps.alert({ kind: 'needs-login', postId, detail: 'X refused the token refresh' })
+        } catch {
+          logFailure('Publisher alert failed')
+        }
+      } else if (state === 'ok') {
+        unansweredRefresh = null
+      }
+    }
     return state
+  }
+
+  function pauseAfterRefresh(postId: string, answered: boolean): void {
+    state = 'bad'
+    lastProbeAt = now()
+    unansweredRefresh = answered ? null : postId
   }
 
   async function tick(): Promise<void> {
@@ -94,6 +117,7 @@ export function createPublisher(deps: PublisherDeps) {
       let dispatchStarted = false
       let result: PublishResult | null = null
       let needsLogin = false
+      let refreshFailed = false
       try {
         let imageBytes: Buffer | null = null
         try {
@@ -118,7 +142,7 @@ export function createPublisher(deps: PublisherDeps) {
 
         if (result === null) {
           try {
-            let published: Awaited<ReturnType<PublisherDeps['x']['postTweet']>>
+            let published: PostOutcome
             dispatchStarted = true
             if (imageBytes === null) {
               published = await deps.x.postTweet(post.text, now() + budgetMs)
@@ -127,6 +151,7 @@ export function createPublisher(deps: PublisherDeps) {
             }
             result = published.result
             needsLogin = published.needsLogin
+            refreshFailed = published.refreshFailed === true
           } catch {
             result = {
               channel: 'x',
@@ -145,10 +170,7 @@ export function createPublisher(deps: PublisherDeps) {
         if (!finished.ok) {
           throw new Error('publish result could not be recorded')
         }
-        if (needsLogin) {
-          state = 'bad'
-          lastProbeAt = now()
-        }
+        if (needsLogin || refreshFailed) pauseAfterRefresh(post.postId, needsLogin)
         const reset = deps.x.rateLimitUntil?.() ?? 0
         if (reset > now()) {
           state = 'bad'
@@ -200,9 +222,8 @@ export function createPublisher(deps: PublisherDeps) {
             detail: 'could not record publish outcome'
           })
         }
+        if (needsLogin || refreshFailed) pauseAfterRefresh(post.postId, needsLogin)
         if (needsLogin) {
-          state = 'bad'
-          lastProbeAt = now()
           try {
             deps.alert({
               kind: 'needs-login',

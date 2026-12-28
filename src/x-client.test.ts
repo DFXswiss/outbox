@@ -574,6 +574,46 @@ describe('X publisher client', () => {
     expect({ tweets, tokens }).toEqual({ tweets: 1, tokens: 1 })
   })
 
+  describe.each([
+    { label: 'a network failure', answer: () => { throw new Error('socket failed') }, error: 'Network request failed' },
+    // Shape: https://docs.x.com/x-api/fundamentals/response-codes-and-errors
+    { label: 'HTTP 503', answer: () => json({ title: 'Unavailable' }, 503), error: 'HTTP 503: Unavailable' },
+    { label: 'HTTP 429', answer: () => json({ title: 'Too Many Requests' }, 429), error: 'HTTP 429: Too Many Requests' }
+  ])('when the token refresh ends in $label', ({ answer, error }) => {
+    const image = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+    it.each([
+      { stage: 'before the tweet', expired: true, bytes: null, uncertain: undefined },
+      { stage: 'after an upload 401', expired: false, bytes: image, uncertain: undefined },
+      { stage: 'after a tweet 401', expired: false, bytes: null, uncertain: true }
+    ])('does not ask for a new login $stage', async ({ expired, bytes, uncertain }) => {
+      if (expired) db.prepare('UPDATE x_credentials SET accessTokenExpiresAt = NULL WHERE id = 1').run()
+      const x = client(async (input) => {
+        if (String(input).endsWith('/2/oauth2/token')) return answer()
+        // Shape: https://docs.x.com/x-api/fundamentals/response-codes-and-errors
+        return json({ title: 'expired' }, 401)
+      })
+      const response = await x.postTweet('hello', NOW + 20_000, bytes)
+      expect(response).toMatchObject({ result: { ok: false, error }, needsLogin: false, refreshFailed: true })
+      expect(response.result.uncertain).toBe(uncertain)
+      expect(x.loginRequired()).toBe(false)
+    })
+  })
+
+  it('reports a required login when X refuses the refresh during a probe, until a refresh succeeds', async () => {
+    db.prepare('UPDATE x_credentials SET accessTokenExpiresAt = NULL WHERE id = 1').run()
+    let refuse = true
+    const x = client(async (input) => {
+      if (!String(input).endsWith('/2/oauth2/token')) return json({ data: { username: 'test_handle' } })
+      // Shape: https://docs.x.com/fundamentals/authentication/oauth-2-0/authorization-code
+      return refuse ? json({ error: 'invalid_grant' }, 400) : json(TOKEN_RESPONSE)
+    })
+    expect(await x.probe()).toBe('bad')
+    expect(x.loginRequired()).toBe(true)
+    refuse = false
+    expect(await x.probe()).toBe('ok')
+    expect(x.loginRequired()).toBe(false)
+  })
+
   it('refreshes once after a STATUS 401 and does not refresh again after a tweet 401', async () => {
     let statusChecks = 0
     let tweets = 0

@@ -756,6 +756,59 @@ describe('serial publisher', () => {
     await publisher.stop()
   })
 
+  it('pauses without a needs-login alert when a refresh got no answer, and alerts once a probe shows the refusal', async () => {
+    const first = approve('refresh without an answer', NOW - 1)
+    const second = approve('wait for recovery', NOW)
+    const alerts: Alert[] = []
+    let probe: 'ok' | 'bad' = 'ok'
+    let refused = false
+    let sends = 0
+    const publisher = createPublisher({
+      db,
+      x: {
+        probe: async () => probe,
+        loginRequired: () => refused,
+        postTweet: async () => {
+          sends += 1
+          return {
+            result: { channel: 'x', ok: false, error: 'Network request failed' },
+            needsLogin: false,
+            refreshFailed: true
+          }
+        }
+      },
+      alert: (alert) => alerts.push(alert),
+      log: () => {},
+      now: () => clock.now,
+      intervalMs: 1_000_000,
+      reprobeMs: 100
+    })
+    await publisher.start()
+    await publisher.tick()
+    expect(status(first.id)).toBe('failed')
+    expect(publisher.probeState()).toBe('bad')
+    expect(alerts.map((item) => item.kind)).toEqual(['failed'])
+
+    await publisher.tick()
+    expect(sends).toBe(1)
+    expect(status(second.id)).toBe('pending')
+
+    probe = 'bad'
+    clock.now += 100
+    await publisher.tick()
+    expect(alerts.map((item) => item.kind)).toEqual(['failed'])
+
+    refused = true
+    clock.now += 100
+    await publisher.tick()
+    clock.now += 100
+    await publisher.tick()
+    expect(alerts.slice(1)).toEqual([
+      { kind: 'needs-login', postId: first.id, detail: 'X refused the token refresh' }
+    ])
+    await publisher.stop()
+  })
+
   it('logs and recovers when the due-post claim throws once', async () => {
     const post = approve('recover after claim failure', NOW)
     db.exec(`
