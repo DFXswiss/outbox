@@ -1253,6 +1253,28 @@ describe('cross-site POST', () => {
     expect((await call(h.port, '/api/submit', { ...options, origin: 'null' })).status).toBe(403)
     expect(entryCount(h.db)).toBe(1)
   })
+
+  it('sends a referrer policy under which a browser form keeps its Origin', async () => {
+    // Under `no-referrer` a browser sends `Origin: null` on a form POST, so the
+    // origin check would refuse the service's own submit and approve forms.
+    const h = await start()
+    const page = await call(h.port, '/', { headers: { cookie: `outbox=${TOKEN_A}` } })
+    expect(page.status).toBe(200)
+    expect(page.headers.get('referrer-policy')).toBe('same-origin')
+
+    const form = {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        cookie: `outbox=${TOKEN_A}`
+      },
+      body: new URLSearchParams({ text: CLEAN, scheduledAt: FUTURE_LOCAL }).toString()
+    }
+    expect((await call(h.port, '/api/submit', { ...form, origin: 'null' })).status).toBe(403)
+    expect((await call(h.port, '/api/submit', form)).status).toBe(303)
+    expect(entryCount(h.db)).toBe(1)
+  })
+
   it('rejects a mutating POST with a Cookie and a foreign Origin and writes the attempt to audit', async () => {
     const h = await start()
     const res = await call(h.port, '/api/submit', {
