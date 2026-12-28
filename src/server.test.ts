@@ -835,11 +835,11 @@ describe('POST /api/submit', () => {
     expect(answer).not.toContain('[reset]')
   })
 
-  it('cuts the connection when an oversized body does not end', async () => {
+  it('stops reading and resets the connection when an oversized body goes on far beyond the limit', async () => {
     const h = await start()
     const headers = ['Content-Type: application/json', `Authorization: Bearer ${TOKEN_A}`]
     const answer = await sendRaw(h.port, headers, Buffer.alloc(24 * 1024 * 1024, 'x'))
-    expect(answer).not.toContain('HTTP/1.1')
+    expect(answer).toContain('[reset]')
   })
 
   it('rejects multipart text fields larger than the body limit', async () => {

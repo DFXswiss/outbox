@@ -224,9 +224,9 @@ function originMatchesHost(req: IncomingMessage): boolean {
 }
 
 /**
- * Returns null for a body over the limit. The rest is read and dropped first: leaving the
- * stream early destroys the socket, and the client gets a reset instead of the 413.
- * Beyond DRAIN_LIMIT the connection is cut.
+ * Returns null for a body over the limit. The rest is read and dropped first: answering while
+ * the client still sends resets the connection, and the client can lose the 413.
+ * Beyond DRAIN_LIMIT reading stops and the connection is reset.
  */
 async function readBodyBytes(req: IncomingMessage, limit: number): Promise<Buffer | null> {
   let chunks: Buffer[] = []
