@@ -37,6 +37,10 @@ function fixture() {
   }
 }
 
+function crossDevice(): never {
+  throw Object.assign(new Error('EXDEV: cross-device link not permitted'), { code: 'EXDEV' })
+}
+
 afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true })
 })
@@ -48,6 +52,38 @@ describe('capture installation', () => {
     expect(readFileSync(join(outputRoot, 'one.png'), 'utf8')).toBe('new one')
     expect(readFileSync(join(outputRoot, 'two.png'), 'utf8')).toBe('new two')
     expect(readFileSync(join(outputRoot, 'capture.json'), 'utf8')).toBe('new metadata')
+  })
+
+  it('installs across filesystems, where rename fails with EXDEV', () => {
+    const { options, outputRoot, stageRoot, stagedRoot } = fixture()
+    installCapture({ ...options, fileSystem: { ...fs, renameSync: crossDevice } })
+    expect(readFileSync(join(outputRoot, 'one.png'), 'utf8')).toBe('new one')
+    expect(readFileSync(join(outputRoot, 'two.png'), 'utf8')).toBe('new two')
+    expect(readFileSync(join(outputRoot, 'capture.json'), 'utf8')).toBe('new metadata')
+    expect(readFileSync(join(stageRoot, 'backup', 'one.png'), 'utf8')).toBe('old one')
+    expect(fs.readdirSync(stagedRoot)).toEqual([])
+  })
+
+  it('restores all previous files when a copy across filesystems fails', () => {
+    const { options, outputRoot, stagedRoot } = fixture()
+    const originalCopy = fs.copyFileSync
+    expect(() => installCapture({
+      ...options,
+      fileSystem: {
+        ...fs,
+        renameSync: crossDevice,
+        copyFileSync: (source, destination) => {
+          if (String(source) === join(stagedRoot, 'two.png')) {
+            writeFileSync(destination, 'partial')
+            throw new Error('copy failed')
+          }
+          return originalCopy(source, destination)
+        }
+      }
+    })).toThrow('copy failed')
+    expect(readFileSync(join(outputRoot, 'one.png'), 'utf8')).toBe('old one')
+    expect(readFileSync(join(outputRoot, 'two.png'), 'utf8')).toBe('old two')
+    expect(readFileSync(join(outputRoot, 'capture.json'), 'utf8')).toBe('old metadata')
   })
 
   it('restores all previous files after an install failure', () => {

@@ -60,6 +60,17 @@ export function checkForbiddenClaims(entries: EntryLike[], rules: TopicRules): R
   return findings
 }
 
+/**
+ * "not provisional", "no longer provisional", "isn't a provisional", "non-provisional".
+ * Only listed filler words may stand between, so "not final but provisional" stays a qualifier.
+ */
+const NEGATED_QUALIFIER =
+  /\b(?:(?:not|never|no|nothing|neither|nor|without|cannot|\w+n['’]t)[\s*"“”]+(?:(?:a|an|the|any|at all|longer|yet|be|been|being|remain|stay|considered|really|actually|even|just|only|merely|simply)[\s*"“”]+)*|non[\s-]?)provisional/gi
+
+function hasProvisionalQualifier(sentence: string): boolean {
+  return /provisional/i.test(sentence.replace(NEGATED_QUALIFIER, ''))
+}
+
 export function checkProvisionalQualifier(
   entries: EntryLike[],
   rules: TopicRules
@@ -76,7 +87,7 @@ export function checkProvisionalQualifier(
     )
     if (parameterSentences.length === 0) continue
     parameterEntryCount += 1
-    if (parameterSentences.some((sentence) => !/provisional/i.test(sentence))) {
+    if (parameterSentences.some((sentence) => !hasProvisionalQualifier(sentence))) {
       missing.push(entry.id)
     }
   }

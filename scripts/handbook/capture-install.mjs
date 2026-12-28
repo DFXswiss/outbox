@@ -2,6 +2,22 @@
 import * as fs from 'node:fs'
 import { dirname, join } from 'node:path'
 
+// The stage lies in the temporary directory, which may be another filesystem, where rename fails with EXDEV.
+function move(fileSystem, source, destination) {
+  try {
+    fileSystem.renameSync(source, destination)
+  } catch (error) {
+    if (error?.code !== 'EXDEV') throw error
+    try {
+      fileSystem.copyFileSync(source, destination)
+    } catch (copyError) {
+      fileSystem.rmSync(destination, { force: true })
+      throw copyError
+    }
+    fileSystem.rmSync(source)
+  }
+}
+
 export function installCapture({ stageRoot, previousFiles, stagedFiles, metadataSource, metadataDestination, fileSystem = fs }) {
   const backupRoot = join(stageRoot, 'backup')
   fileSystem.mkdirSync(backupRoot, { recursive: true })
@@ -12,15 +28,15 @@ export function installCapture({ stageRoot, previousFiles, stagedFiles, metadata
       if (!fileSystem.existsSync(source)) continue
       const backup = join(backupRoot, relativePath)
       fileSystem.mkdirSync(dirname(backup), { recursive: true })
-      fileSystem.renameSync(source, backup)
+      move(fileSystem, source, backup)
       backedUp.push({ source, backup })
     }
     for (const { source, destination } of stagedFiles) {
       fileSystem.mkdirSync(dirname(destination), { recursive: true })
-      fileSystem.renameSync(source, destination)
+      move(fileSystem, source, destination)
       installed.push(destination)
     }
-    fileSystem.renameSync(metadataSource, metadataDestination)
+    move(fileSystem, metadataSource, metadataDestination)
     installed.push(metadataDestination)
   } catch (installError) {
     for (const path of installed) {
@@ -30,7 +46,7 @@ export function installCapture({ stageRoot, previousFiles, stagedFiles, metadata
     for (const { source, backup } of backedUp.reverse()) {
       try {
         fileSystem.mkdirSync(dirname(source), { recursive: true })
-        if (fileSystem.existsSync(backup)) fileSystem.renameSync(backup, source)
+        if (fileSystem.existsSync(backup)) move(fileSystem, backup, source)
       } catch (error) {
         restoreErrors.push(`${source}: ${error instanceof Error ? error.message : String(error)}`)
       }

@@ -166,6 +166,34 @@ describe('checkProvisionalQualifier', () => {
     ).toEqual({ missing: ['miss-post', 'miss-card'], parameterEntryCount: 3 })
   })
 
+  it.each([
+    'The confirmation depth of 2016 blocks is not provisional.',
+    'The confirmation depth of 2016 blocks is no longer provisional.',
+    'The confirmation depth of 2016 blocks is not a provisional value.',
+    "The confirmation depth of 2016 blocks isn't provisional.",
+    'The confirmation depth of 2016 blocks isn’t provisional.',
+    'The confirmation depth of 2016 blocks was never provisional.',
+    'The non-provisional confirmation depth is 2016 blocks.',
+    'The confirmation depth of 2016 blocks is NOT *provisional*.'
+  ])('does not accept a negated qualifier: %s', (text) => {
+    expect(checkProvisionalQualifier([entry('negated', text)], topicRules)).toEqual({
+      missing: ['negated'],
+      parameterEntryCount: 1
+    })
+  })
+
+  it.each([
+    'The confirmation depth of 2016 blocks is not final but provisional.',
+    'The confirmation depth of 2016 blocks is not final, only provisional.',
+    'Do not rely on the provisional confirmation depth of 2016 blocks.',
+    'Fees are not provisional, but the provisional confirmation depth is 2016 blocks.'
+  ])('accepts a qualifier when the negation belongs to something else: %s', (text) => {
+    expect(checkProvisionalQualifier([entry('qualified', text)], topicRules)).toEqual({
+      missing: [],
+      parameterEntryCount: 1
+    })
+  })
+
   it('does not flag a number that is not in the parameter list', () => {
     expect(
       checkProvisionalQualifier([entry('other', 'The mint waits for 12 blocks.')], topicRules)
