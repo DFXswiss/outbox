@@ -18,11 +18,15 @@ jobs:
   create-release-pr:
     name: Create Release PR
     runs-on: ubuntu-latest
+    # Queues behind its own previous run (concurrency above): 4 + 4 minutes stays under ten.
+    timeout-minutes: 4
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          # Nothing is pushed; gh reads GH_TOKEN from the step env.
+          persist-credentials: false
 
       - name: Fetch main branch
         run: git fetch origin main
@@ -32,9 +36,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # Qualify the head as this repository's develop. `--head develop` alone
-          # can match a fork's develop and skip opening the in-repo release PR.
-          PR_COUNT=$(gh pr list --base main --head "${GITHUB_REPOSITORY}:develop" --state open --json number --jq 'length')
+          # Count only pull requests whose head is this repository's develop.
+          # `--head develop` alone also matches a fork's develop, which would skip
+          # opening the in-repo release PR; gh does not accept `owner:branch` for
+          # --head (it then matches nothing), so forks are filtered out here.
+          PR_COUNT=$(gh pr list --base main --head develop --state open --json number,isCrossRepository --jq '[.[] | select(.isCrossRepository | not)] | length')
           echo "pr_exists=$([[ $PR_COUNT -gt 0 ]] && echo 'true' || echo 'false')" >> "$GITHUB_OUTPUT"
           echo "::notice::Open PRs from develop to main: $PR_COUNT"
 
