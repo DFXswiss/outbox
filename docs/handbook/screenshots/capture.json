@@ -37,7 +37,7 @@
     "src/twitter-text.d.ts",
     "src/x-client.ts"
   ],
-  "inputsSha256": "fbf8b601ad1621e89b28ddefd2cc660575dc4570f919e06f2ed554321d373cac",
+  "inputsSha256": "1760d27ba163d7bf80989d87ce60dba96aff7349a42271474eaf95b8500a79a6",
   "viewport": {
     "width": 760,
     "height": "visible body content + 24px"
