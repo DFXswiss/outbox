@@ -1,0 +1,48 @@
+name: Handbook
+
+on:
+  pull_request:
+  push:
+    branches:
+      - develop
+
+permissions:
+  contents: read
+
+# One group per pull request, where a new push replaces the running check, and
+# one per commit for pushes, so every commit on develop keeps its own result.
+concurrency:
+  group: handbook-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  handbook:
+    name: Build and inspect handbook
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Install image inspection tools
+        run: sudo apt-get update && sudo apt-get install -y tesseract-ocr zbar-tools
+
+      - name: Show image inspection tool versions
+        run: tesseract --version && zbarimg --version
+
+      - name: Build handbook
+        run: npm run handbook:build -- "$RUNNER_TEMP/handbook"
+
+      - name: Check handbook content
+        run: npm run handbook:gate -- "$RUNNER_TEMP/handbook"

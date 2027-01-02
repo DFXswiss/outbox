@@ -1,0 +1,10 @@
+node_modules
+_handbook-deps
+dist
+coverage
+*.log
+*.sqlite*
+content/*/rules.json
+.env
+.env.*
+e2e-run.json
