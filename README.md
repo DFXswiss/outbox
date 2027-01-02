@@ -44,7 +44,7 @@ Mail login does **not** elevate Admin. Approvers stay on wallet sign-in.
 
 1. Outbox requests `POST /v1/auth/mail` with a redirect URI pointing to its callback. The mail opens the DFX mail-login page, which calls `GET /v1/auth/mail/redirect?code=…`; its 200 JSON `redirectUrl` is opened by the page. The DFX API accepts the callback only when its `SERVICES_URL` (a semicolon-separated list) contains the origin of `OUTBOX_PUBLIC_URL`; otherwise mail login is refused. Keep the DFX frontend as the first entry, because the API builds its own links from it.
 2. The callback receives a staff JWT with `tfaRequired`, stores it in a ten-minute pending session, and redirects to `/auth/tfa` without the JWT in the URL. It does not set a working cookie yet.
-3. Every email sign-in asks for the current authenticator code. A recent sign-in does not skip this step. Outbox requests `POST /v1/auth/2fa?level=Strict`. A 201 shows the new secret and URI for enrollment. A 409 means the authenticator is already set up and shows only the code field. Wallet sign-in does not ask for a code.
+3. Every email sign-in asks for the current authenticator code. A recent sign-in does not skip this step. Outbox requests `POST /v1/auth/2fa?level=Strict`. A 201 shows the new secret and URI for enrollment. A 409 means the authenticator is already set up and shows only the code field. Wallet sign-in does not ask for a code. After five wrong codes Outbox refuses the mail token until it expires, also in a new pending session, and asks for a new sign-in link. Codes that the DFX API did not check (HTTP 429, 5xx, no answer) do not count.
 4. Outbox calls `POST /v1/auth/2fa/verify` itself because DFX binds the proof to the caller's IP address. Outbox then calls `GET /v1/auth/introspect/outbox`. The working cookie is issued only after verify returns 201 and introspect returns 200. Outbox also sets `outbox_tfa`, an HMAC of that cookie's token. A later request accepts a mail token only when both cookies are present. If introspect returns a server error, the pending session stays and the page says "Please try again." Missing verified staff name is a hard error.
 
 **Approver login**
@@ -168,7 +168,7 @@ Channel status: `pending | in-flight | sent | failed | uncertain`. `PublishResul
 - OAuth 2.0 user token against `api.x.com`.
 - Scopes: `tweet.read`, `tweet.write`, `users.read`, `offline.access`, and `media.write` for media upload.
 - One-shot `POST /2/media/upload` (`media_category=tweet_image`) before `POST /2/tweets`; when `processing_info` is present, poll `GET /2/media/upload?command=STATUS` no sooner than one second later until `succeeded`. A `failed` or unknown state or deadline ends as `failed` before the tweet. Refresh uses `POST /2/oauth2/token`.
-- One refresh on HTTP 401, never a second. Failed refresh **after dispatch** (tweet call already sent) → CAS `in-flight → uncertain`, no loop. Failed refresh **before dispatch** → `failed` (retry allowed). Every failed refresh pauses the queue until a later probe is ok. The `needs-login` alert is raised only when X refuses the refresh; a network failure, HTTP 429 or a 5xx does not raise it. If X refuses the refresh in a later probe, the alert follows then.
+- One refresh on HTTP 401, never a second. Failed refresh **after dispatch** (tweet call already sent) → CAS `in-flight → uncertain`, no loop. Failed refresh **before dispatch** → `failed` (retry allowed). Every failed refresh pauses the queue until a later probe is ok. The `needs-login` alert is raised only when X refuses the refresh with HTTP 400 or 401; a network failure, any other status, or a 200 without an access token does not raise it. If X refuses the refresh in a later probe, the alert follows then.
 - Any media upload failure occurs before the tweet request, so it is `failed` and no tweet request is sent.
 - No auto-retry after an accepted `POST /2/tweets`.
 - Boot probe: `GET /2/users/me` username, strip a leading `@` on **both** sides, compare to configured handle. Mismatch → `probes.x=bad`, no send.
@@ -270,7 +270,7 @@ What is not real:
 
 SQLite WAL. Tables: bundles, entries, scheduled_posts, publish_results, audit, media, x_credentials (the X OAuth token pair; the refresh token is stored at rest because it rotates). There is no `drafts` table.
 
-Pending mail sessions in `auth_pending` are unusable after ten minutes. Expired rows are deleted at the next login step or server restart; used rows are deleted immediately. Audit rows distinguish `actorKind = 'user'` with numeric JWT IDs from `actorKind = 'system'` with null IDs.
+Pending mail sessions in `auth_pending` are unusable after ten minutes. Expired rows are deleted at the next login step or server restart; used rows are deleted immediately. `auth_code_attempts` counts the wrong authenticator codes per mail token, stored as a SHA-256 hash, until that token expires. Audit rows distinguish `actorKind = 'user'` with numeric JWT IDs from `actorKind = 'system'` with null IDs.
 
 Phase 1: **one entry per bundle**. `GET`/`POST /review/:id` uses the bundle id. `media` stores deduplicated PNG/JPEG bytes by SHA-256.
 
@@ -285,6 +285,7 @@ Bundles and scheduled_posts store `authoredByUser` + `authoredByAccount` (JWT `u
 | Stolen JWT | HS256; short TTL; introspect on every authenticated route |
 | Wrong role | `hasRoleAccess`; ACCOUNT token is not enough |
 | Outbox without TOTP | mail-origin `tfaRequired` **and** DFX TFA interceptor 200 (completed TOTP) **and** Outbox cookie `outbox_tfa`. A mail token alone is never enough, including inside the DFX API's 24-hour window. Claim presence alone is not enough. |
+| Guessing authenticator codes | five wrong codes per mail token, counted in SQLite before each check; then the token is refused until it expires |
 | Publish without approval | no endpoint; no DOM control; tests |
 | Double post on X | no auto-retry after accepted tweet; retry only `failed`; `uncertain` not requeued |
 | Token in logs | denylist |

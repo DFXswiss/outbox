@@ -38,7 +38,7 @@ export function createPublisher(deps: PublisherDeps) {
   let active = false
   let state: 'ok' | 'bad' = 'bad'
   let lastProbeAt = Number.NEGATIVE_INFINITY
-  /** Post whose token refresh got no answer from X; a later probe shows whether the login is lost. */
+  /** Post whose token refresh failed without a refusal from X; a later probe shows whether the login is lost. */
   let unansweredRefresh: string | null = null
   let interval: ReturnType<typeof setInterval> | null = null
   let tickFlight: Promise<void> | null = null

@@ -5,7 +5,7 @@ import {
   type ServerResponse
 } from 'node:http'
 import { readFileSync, readdirSync } from 'node:fs'
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { z } from 'zod'
@@ -54,6 +54,7 @@ export type OutboxServerDeps = {
 const COOKIE_NAME = 'outbox'
 const TFA_COOKIE_NAME = 'outbox_tfa'
 const COOKIE_MAX_AGE_SEC = 12 * 60 * 60
+const MAX_WRONG_CODES = 5
 const BODY_LIMIT = 1_000_000
 const MULTIPART_LIMIT = 6 * 1024 * 1024
 const DRAIN_LIMIT = 16 * 1024 * 1024
@@ -145,6 +146,14 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
  */
 export function sessionCookie(token: string): string {
   return `${COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; Max-Age=${COOKIE_MAX_AGE_SEC}; HttpOnly; Secure; SameSite=Strict`
+}
+
+/**
+ * Header and payload of a JWT, with the dot before the signature. Wrong codes are counted on this
+ * part: base64url can spell one signature in several ways, and each spelling is another string.
+ */
+function signedPart(token: string): string {
+  return token.slice(0, token.lastIndexOf('.') + 1)
 }
 
 function tfaProof(token: string, secret: string): string {
@@ -354,7 +363,28 @@ function validImage(bytes: Buffer | null): boolean {
 
 export function createOutboxServer(deps: OutboxServerDeps): Server {
   const now = deps.now ?? (() => Date.now())
-  deps.db.prepare('DELETE FROM auth_pending WHERE createdAt <= ?').run(now() - 600_000)
+  const dropExpiredSignIns = () => {
+    deps.db.prepare('DELETE FROM auth_pending WHERE createdAt <= ?').run(now() - 600_000)
+    deps.db.prepare('DELETE FROM auth_code_attempts WHERE expiresAt <= ?').run(now())
+  }
+  /** Authenticator codes tried with one mail token, across all its pending sessions. */
+  const codeAttempts = (token: string) => {
+    const tokenHash = createHash('sha256').update(signedPart(token)).digest('hex')
+    return {
+      open: (expiresAt: number) => {
+        deps.db.prepare('INSERT OR IGNORE INTO auth_code_attempts (tokenHash, wrongCodes, expiresAt) VALUES (?, 0, ?)').run(tokenHash, expiresAt)
+      },
+      /** Counts a code before it is checked, so that parallel requests cannot pass the limit. */
+      take: () => deps.db.prepare('UPDATE auth_code_attempts SET wrongCodes = wrongCodes + 1 WHERE tokenHash = ? AND wrongCodes < ?').run(tokenHash, MAX_WRONG_CODES).changes === 1,
+      /** Takes the count back when the code was right or was not checked. */
+      giveBack: () => { deps.db.prepare('UPDATE auth_code_attempts SET wrongCodes = wrongCodes - 1 WHERE tokenHash = ? AND wrongCodes > 0').run(tokenHash) },
+      used: () => {
+        const row = deps.db.prepare('SELECT wrongCodes FROM auth_code_attempts WHERE tokenHash = ?').get(tokenHash) as { wrongCodes: number } | undefined
+        return row !== undefined && row.wrongCodes >= MAX_WRONG_CODES
+      }
+    }
+  }
+  dropExpiredSignIns()
   const brand = deps.brand
   const upstream = (deps.dfxApiBaseUrl ?? '').replace(/\/$/, '')
   const publicUrl = deps.outboxPublicUrl ?? ''
@@ -442,8 +472,9 @@ export function createOutboxServer(deps: OutboxServerDeps): Server {
 
     const redirect = (path: string, cookie?: string | string[]) => send(res, 302, '', { location: path, ...(cookie ? { 'set-cookie': cookie } : {}) })
     const pendingCookie = (id: string, maxAge = 600) => `outbox_pending=${encodeURIComponent(id)}; Path=/auth; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${publicUrl.startsWith('https:') ? '; Secure' : ''}`
+    const refuseMailToken = () => send(res, 403, renderPlainPage('Sign-in not possible', 'Too many wrong codes. Request a new sign-in link.'), { 'content-type': 'text/html; charset=utf-8', 'set-cookie': pendingCookie('', 0) })
     const pending = () => {
-      deps.db.prepare('DELETE FROM auth_pending WHERE createdAt <= ?').run(now() - 600_000)
+      dropExpiredSignIns()
       const id = readCookie(req, 'outbox_pending')
       if (!id) return null
       return deps.db.prepare('SELECT id, token FROM auth_pending WHERE id = ?').get(id) as { id: string; token: string } | undefined ?? null
@@ -501,7 +532,10 @@ export function createOutboxServer(deps: OutboxServerDeps): Server {
       if (!deps.jwtSecret) { sendHtml(res, 503, renderPlainPage('Sign-in not possible', 'Sign-in is not configured.')); return }
       const claims = decodeJwtHs256(token, deps.jwtSecret)
       if (!claims || claims.tfaRequired !== true || !validJwtClaims(claims, now())) { sendHtml(res, 401, renderPlainPage('Sign-in not possible', 'Please sign in again.')); return }
-      deps.db.prepare('DELETE FROM auth_pending WHERE createdAt <= ?').run(now() - 600_000)
+      dropExpiredSignIns()
+      const attempts = codeAttempts(token)
+      if (attempts.used()) { refuseMailToken(); return }
+      attempts.open((claims.exp as number) * 1000)
       const id = randomBytes(32).toString('hex')
       deps.db.prepare('INSERT INTO auth_pending (id, token, createdAt) VALUES (?, ?, ?)').run(id, token, now())
       redirect('/auth/tfa', pendingCookie(id))
@@ -510,15 +544,40 @@ export function createOutboxServer(deps: OutboxServerDeps): Server {
     if (pathname === '/auth/tfa' && (method === 'GET' || method === 'POST')) {
       const item = pending()
       if (!item) { redirect('/login', pendingCookie('', 0)); return }
+      const attempts = codeAttempts(item.token)
+      if (attempts.used()) { refuseMailToken(); return }
       try {
         const headers = { authorization: `Bearer ${item.token}` }
         if (method === 'POST') {
           const parsed = await parseFields(req)
           const code = parsed.ok ? parsed.fields.code ?? '' : ''
           if (!/^[0-9]{6}$/.test(code)) { sendHtml(res, 400, renderTfaPage({ error: 'Enter a six-digit code.' })); return }
-          const verified = await upstreamRequest('/v1/auth/2fa/verify', { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ token: code }) })
-          if (verified.status >= 500 || verified.status === 429) { sendHtml(res, 502, renderTfaPage({ error: 'Please try again later.' })); return }
-          if (verified.status !== 201) { sendHtml(res, 400, renderTfaPage({ error: 'Invalid code. Please try again.' })); return }
+          if (!attempts.take()) {
+            // The count is at the limit, or its row is gone because the token expired meanwhile.
+            if (attempts.used()) refuseMailToken()
+            else redirect('/login', pendingCookie('', 0))
+            return
+          }
+          let verified: Response
+          try {
+            verified = await upstreamRequest('/v1/auth/2fa/verify', { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ token: code }) })
+          } catch (error) {
+            attempts.giveBack()
+            throw error
+          }
+          if (verified.status >= 500 || verified.status === 429) {
+            attempts.giveBack()
+            sendHtml(res, 502, renderTfaPage({ error: 'Please try again later.' }))
+            return
+          }
+          if (verified.status !== 201) {
+            if (!attempts.used()) { sendHtml(res, 400, renderTfaPage({ error: 'Invalid code. Please try again.' })); return }
+            const signed = signedPart(item.token)
+            deps.db.prepare('DELETE FROM auth_pending WHERE substr(token, 1, ?) = ?').run(signed.length, signed)
+            refuseMailToken()
+            return
+          }
+          attempts.giveBack()
           await finishPending(item)
           return
         }

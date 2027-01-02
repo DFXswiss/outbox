@@ -37,11 +37,11 @@
     "src/twitter-text.d.ts",
     "src/x-client.ts"
   ],
-  "inputsSha256": "1760d27ba163d7bf80989d87ce60dba96aff7349a42271474eaf95b8500a79a6",
+  "inputsSha256": "85fd6a103cd8af50b43161fc4bca938510be36f3f256fc01043d3a5b8345999d",
   "viewport": {
     "width": 760,
     "height": "visible body content + 24px"
   },
   "deviceScaleFactor": 2,
-  "count": 51
+  "count": 52
 }

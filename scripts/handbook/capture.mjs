@@ -523,6 +523,14 @@ async function main() {
   await loginPage.locator('#code').fill('123456')
   await Promise.all([loginPage.waitForNavigation(), loginPage.locator('form[action="/auth/tfa"] button').click()])
   await capture(loginPage, '06-login', '07-tfa-retry', ['Please try again.', 'six-digit code'], { absent: ['Invalid code'] })
+  tfaMode = 'wrong'
+  // A token of its own: the codes above already count against the other one.
+  await loginPage.goto(`http://127.0.0.1:${appPort}/auth/callback?session=${encodeURIComponent(jwt('OUTBOX', 4, true))}`)
+  for (let attempt = 1; attempt <= 5; attempt += 1) {
+    await loginPage.locator('#code').fill('123456')
+    await Promise.all([loginPage.waitForNavigation(), loginPage.locator('form[action="/auth/tfa"] button').click()])
+  }
+  await capture(loginPage, '06-login', '09-too-many-codes', ['Too many wrong codes.', 'Request a new sign-in link.'], { absent: ['six-digit code'] })
   tfaMode = 'configured'
   await loginContext.close()
 

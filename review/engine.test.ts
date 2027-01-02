@@ -180,7 +180,17 @@ describe('checkProvisionalQualifier', () => {
     'The confirmation depth of 2016 blocks is hardly provisional.',
     'The confirmation depth of 2016 blocks is unprovisional.',
     'The confirmation depth of 2016 blocks is not in any sense provisional.',
-    'Nothing about the 2016 blocks is provisional.'
+    'Nothing about the 2016 blocks is provisional.',
+    'The confirmation depth of 2016 blocks is not-provisional.',
+    'The confirmation depth of 2016 blocks is not (provisional).',
+    'The confirmation depth of 2016 blocks is not _provisional_.',
+    'The confirmation depth of 2016 blocks is _not_ provisional.',
+    "The confirmation depth of 2016 blocks is not 'provisional'.",
+    'The confirmation depth of 2016 blocks is not a (provisional) value.',
+    'The confirmation depth of 2016 blocks is not _currently_ provisional.',
+    'The confirmation depth of 2016 blocks is not, repeat not, provisional.',
+    "The confirmation depth of 2016 blocks isn't, provisional.",
+    'The non-(provisional) confirmation depth is 2016 blocks.'
   ])('does not accept a negated qualifier: %s', (text) => {
     expect(checkProvisionalQualifier([entry('negated', text)], topicRules)).toEqual({
       missing: ['negated'],
@@ -194,12 +204,43 @@ describe('checkProvisionalQualifier', () => {
     'Do not rely on the provisional confirmation depth of 2016 blocks.',
     'Fees are not provisional, but the provisional confirmation depth is 2016 blocks.',
     'The confirmation depth of 2016 blocks is not yet final and provisional.',
-    'The confirmation depth is not final – provisional 2016 blocks.'
+    'The confirmation depth is not final – provisional 2016 blocks.',
+    'The confirmation depth of 2016 blocks is not final (provisional).',
+    'The confirmation depth of 2016 blocks is not final _but_ provisional.',
+    'Is it final: no, provisional, at 2016 blocks.'
   ])('accepts a qualifier when the negation belongs to something else: %s', (text) => {
     expect(checkProvisionalQualifier([entry('qualified', text)], topicRules)).toEqual({
       missing: [],
       parameterEntryCount: 1
     })
+  })
+
+  it.each([
+    'The confirmation depth of 2016 blocks is provisional.',
+    'The confirmation depth is 2016 blocks (provisional).',
+    'The confirmation depth is 2016 blocks, _provisional_.'
+  ])('accepts a qualifier without a negation: %s', (text) => {
+    expect(checkProvisionalQualifier([entry('qualified', text)], topicRules)).toEqual({
+      missing: [],
+      parameterEntryCount: 1
+    })
+  })
+
+  it.each([
+    ['hyphens after a negation', 'not' + '-'.repeat(900_000)],
+    ['commas after a negation', 'not' + ', '.repeat(450_000)],
+    ['negations joined by hyphens', 'not-'.repeat(225_000)],
+    ['negations joined by commas', 'not, '.repeat(180_000)],
+    ['fillers after a negation', 'not ' + 'a-'.repeat(450_000)],
+    ['underscores', '_'.repeat(900_000)],
+    ['words of underscores', 'not ' + 'a_'.repeat(450_000)],
+    ['one long word', 'not ' + 'a'.repeat(900_000)],
+    ['apostrophes in words', "not a''''".repeat(100_000)]
+  ])('stays linear on %s', (_label, filler) => {
+    const started = performance.now()
+    checkProvisionalQualifier([entry('long', `2016 ${filler} end`)], topicRules)
+    // Linear work takes well under this; quadratic work on 900 kB takes minutes.
+    expect(performance.now() - started).toBeLessThan(2_000)
   })
 
   it('does not flag a number that is not in the parameter list', () => {

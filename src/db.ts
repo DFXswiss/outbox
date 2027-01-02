@@ -79,6 +79,12 @@ CREATE TABLE IF NOT EXISTS auth_pending (
   createdAt INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS auth_code_attempts (
+  tokenHash TEXT PRIMARY KEY,
+  wrongCodes INTEGER NOT NULL,
+  expiresAt INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS media (
   sha256 TEXT PRIMARY KEY,
   mime TEXT NOT NULL,
@@ -97,6 +103,7 @@ const OUTBOX_TABLES = [
   'x_credentials',
   'audit',
   'auth_pending',
+  'auth_code_attempts',
   'media'
 ] as const
 

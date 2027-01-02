@@ -60,9 +60,14 @@ export function checkForbiddenClaims(entries: EntryLike[], rules: TopicRules): R
   return findings
 }
 
-const GAP = '[\\s*"“”]+'
+/** Between the words of a clause. No character of a WORD, or the match takes more than linear time. */
+const GAP = '[\\s*_"“”]+'
+/** Directly before the qualifier or a FILLER also brackets, quotes and hyphens: "not (provisional)". */
+const NEAR_GAP = '[\\s*_"“”\'‘’`~()\\[\\]‐‑-]+'
 const NEGATION =
-  "(?:not|never|no|nothing|none|neither|nor|without|cannot|hardly|scarcely|barely|\\w+n['’]t)"
+  "(?:not|never|no|nothing|none|neither|nor|without|cannot|hardly|scarcely|barely|[\\p{L}\\p{N}]+n['’]t)"
+/** With a comma: "not, repeat not, provisional". Without "no": "no, provisional" affirms. */
+const NEGATION_BEFORE_COMMA = "(?:not|never|neither|nor|cannot|hardly|scarcely|barely|[\\p{L}\\p{N}]+n['’]t)"
 /** May stand directly between the negation and the qualifier, in any number. */
 const FILLER =
   '(?:a|an|the|any|at all|longer|yet|be|been|being|remain|stay|considered|really|actually|even|just|only|merely|simply)'
@@ -77,12 +82,14 @@ const WORD = "[\\p{L}\\p{N}][\\p{L}\\p{N}'’-]*"
  * "not provisional", "no longer provisional", "not currently provisional", "by no means
  * provisional", "hardly provisional", "non-provisional", "unprovisional". A negation reaches up to
  * six words ahead within its clause, so "not final but provisional" and "do not rely on the
- * provisional depth" stay qualifiers. Punctuation also ends the clause.
+ * provisional depth" stay qualifiers. Punctuation also ends the clause, so "not final
+ * (provisional)" stays one too; only directly before the qualifier is it skipped.
  */
 const NEGATED_QUALIFIER = new RegExp(
-  `\\b(?:${NEGATION}${GAP}(?:${FILLER}${GAP})*` +
-    `|${NEGATION}${GAP}(?:(?!${CLAUSE_BREAK}\\b|${DETERMINER}${GAP}provisional)${WORD}${GAP}){1,6}?` +
-    '|non[\\s-]?|un)provisional',
+  `(?<![\\p{L}\\p{N}])(?:${NEGATION}${NEAR_GAP}(?:${FILLER}${NEAR_GAP})*` +
+    `|${NEGATION_BEFORE_COMMA}[,\\s*_"“”'‘’\`~()\\[\\]‐‑-]+` +
+    `|${NEGATION}${GAP}(?:(?!${CLAUSE_BREAK}(?![\\p{L}\\p{N}])|${DETERMINER}${GAP}provisional)${WORD}${GAP}){1,6}?` +
+    `|(?:non|un)(?:${NEAR_GAP})?)provisional`,
   'giu'
 )
 

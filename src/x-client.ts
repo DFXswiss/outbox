@@ -157,7 +157,7 @@ export type PostOutcome = {
   result: PublishResult
   /** A person has to authorize again. */
   needsLogin: boolean
-  /** The token refresh got no usable answer (network failure, 429, 5xx); it may work later. */
+  /** The token refresh failed without X refusing the login (anything but HTTP 400 and 401); it may work later. */
   refreshFailed?: boolean
 }
 
@@ -252,7 +252,8 @@ export function createXClient(options: XClientOptions) {
             options.clientSecret
           )
         )
-        const refused = response.status < 500 && response.status !== 429
+        // OAuth refuses a login with these two; any other answer says nothing about the login.
+        const refused = response.status === 400 || response.status === 401
         throw refused ? new LoginRequiredError(detail) : new Error(detail)
       }
       const record = body as Record<string, unknown>

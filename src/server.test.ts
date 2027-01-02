@@ -390,6 +390,140 @@ describe('mail login', () => {
     expect(h.db.prepare('SELECT COUNT(*) AS n FROM auth_pending').get()).toEqual({ n: 1 })
   })
 
+  describe('limit of wrong codes', () => {
+    const TOO_MANY = 'Too many wrong codes. Request a new sign-in link.'
+    const openLink = (h: Harness, token = mailToken()) => call(h.port, `/auth/callback?session=${encodeURIComponent(token)}`)
+    const pendingOf = (result: { headers: Headers }) => result.headers.get('set-cookie')!.split(';')[0]!
+    const submitCode = (h: Harness, cookie: string) => call(h.port, '/auth/tfa', { method: 'POST', headers: { cookie, 'content-type': 'application/x-www-form-urlencoded' }, body: 'code=123456' })
+    // Constructed: the 201 and 5xx answers carry no captured body; the page uses the status only.
+    const verifyAnswers = (statuses: number[], calls: { n: number } = { n: 0 }): typeof fetch => async () => {
+      const status = statuses[Math.min(calls.n, statuses.length - 1)]!
+      calls.n += 1
+      return status === 403 ? Response.json(VERIFY_FORBIDDEN, { status }) : new Response(null, { status })
+    }
+
+    it('refuses the mail token after five wrong codes and drops its pending sessions', async () => {
+      const calls = { n: 0 }
+      const h = await start({
+        fetch: verifyAnswers([403, 403, 403, 403, 403, 201], calls),
+        introspect: async () => ({ ok: true, user: 2, account: 2, role: 'OUTBOX' })
+      })
+      const cookie = pendingOf(await openLink(h))
+      const second = pendingOf(await openLink(h))
+      const other = pendingOf(await openLink(h, mailToken({ user: 2, account: 2 })))
+      for (let attempt = 1; attempt <= 4; attempt += 1) {
+        expect((await submitCode(h, cookie)).text).toContain('Invalid code')
+      }
+      const fifth = await submitCode(h, cookie)
+      expect(fifth.status).toBe(403)
+      expect(fifth.text).toContain(TOO_MANY)
+      expect(fifth.text).not.toContain('name="code"')
+      expect(fifth.headers.get('set-cookie')).toContain('Max-Age=0')
+      expect(h.db.prepare('SELECT COUNT(*) AS n FROM auth_pending').get()).toEqual({ n: 1 })
+      // The next code would be right, but no request reaches the DFX API any more.
+      expect((await submitCode(h, cookie)).location).toBe('/login')
+      expect((await submitCode(h, second)).location).toBe('/login')
+      expect(calls.n).toBe(5)
+      const reopened = await openLink(h)
+      expect(reopened.status).toBe(403)
+      expect(reopened.text).toContain(TOO_MANY)
+      expect(h.db.prepare('SELECT COUNT(*) AS n FROM auth_pending').get()).toEqual({ n: 1 })
+      // Another token is not affected.
+      expect((await submitCode(h, other)).location).toBe('/')
+    })
+
+    it('does not start a new count with a new pending session or another spelling of the signature', async () => {
+      const h = await start({ fetch: verifyAnswers([403]) })
+      const token = mailToken()
+      const first = pendingOf(await openLink(h, token))
+      for (let attempt = 1; attempt <= 3; attempt += 1) await submitCode(h, first)
+      const fresh = pendingOf(await openLink(h, token))
+      expect((await submitCode(h, fresh)).text).toContain('Invalid code')
+      // "=" is padding: the same signature as another string, and still a valid token.
+      const padded = await openLink(h, `${token}=`)
+      expect(padded.location).toBe('/auth/tfa')
+      expect((await submitCode(h, pendingOf(padded))).text).toContain(TOO_MANY)
+      expect(h.db.prepare('SELECT COUNT(*) AS n FROM auth_pending').get()).toEqual({ n: 0 })
+    })
+
+    it('signs in with a right code before the limit', async () => {
+      const h = await start({
+        fetch: verifyAnswers([403, 403, 403, 403, 201]),
+        introspect: async () => ({ ok: true, user: 1, account: 1, role: 'OUTBOX' })
+      })
+      const cookie = pendingOf(await openLink(h))
+      for (let attempt = 1; attempt <= 4; attempt += 1) expect((await submitCode(h, cookie)).status).toBe(400)
+      const result = await submitCode(h, cookie)
+      expect(result.location).toBe('/')
+      expect(result.headers.get('set-cookie')).toContain('outbox=')
+    })
+
+    it.each([
+      { label: '503', answer: async () => new Response(null, { status: 503 }) },
+      { label: '429', answer: async () => new Response(null, { status: 429 }) },
+      { label: 'a network failure', answer: async () => { throw new Error('socket failed') } }
+    ])('does not count a code the DFX API did not check: $label', async ({ answer }) => {
+      let down = true
+      const h = await start({
+        fetch: async () => down ? answer() : new Response(null, { status: 201 }),
+        introspect: async () => ({ ok: true, user: 1, account: 1, role: 'OUTBOX' })
+      })
+      const cookie = pendingOf(await openLink(h))
+      for (let attempt = 1; attempt <= 6; attempt += 1) expect((await submitCode(h, cookie)).status).toBe(502)
+      down = false
+      expect((await submitCode(h, cookie)).location).toBe('/')
+    })
+
+    it('lets no more than five of many parallel codes reach the DFX API', async () => {
+      let calls = 0
+      let release: () => void = () => {}
+      const gate = new Promise<void>((resolve) => { release = resolve })
+      const h = await start({ fetch: async () => {
+        calls += 1
+        await gate
+        return Response.json(VERIFY_FORBIDDEN, { status: 403 })
+      } })
+      const cookie = pendingOf(await openLink(h))
+      let answered = 0
+      const results = Array.from({ length: 12 }, async () => {
+        const result = await submitCode(h, cookie)
+        answered += 1
+        // Seven are refused at once; only then the five at the DFX API get their answer.
+        if (answered === 7) release()
+        return result
+      })
+      const pages = await Promise.all(results)
+      expect(calls).toBe(5)
+      expect(pages.every((page) => page.text.includes(TOO_MANY))).toBe(true)
+    })
+
+    it('keeps the count across a restart and drops it when the token expires', async () => {
+      const h = await start({ fetch: verifyAnswers([403]) })
+      const token = mailToken({ exp: NOW / 1000 + 3600 })
+      const cookie = pendingOf(await openLink(h, token))
+      for (let attempt = 1; attempt <= 5; attempt += 1) await submitCode(h, cookie)
+      const restart = (at: number) => createOutboxServer({ db: h.db, packRoot: '.', brand: 'dfx', introspect, jwtSecret: 'test-jwt-secret', now: () => at, log: () => {} })
+      const count = () => h.db.prepare('SELECT wrongCodes, expiresAt FROM auth_code_attempts').all()
+      restart(NOW + 3_599_999)
+      expect(count()).toEqual([{ wrongCodes: 5, expiresAt: NOW + 3_600_000 }])
+      h.clock.now = NOW + 3_599_999
+      expect((await openLink(h, token)).text).toContain(TOO_MANY)
+      restart(NOW + 3_600_000)
+      expect(count()).toEqual([])
+      h.clock.now = NOW + 3_600_000
+      expect((await openLink(h, token)).status).toBe(401)
+    })
+
+    it('sends the person to sign in again when the token expires while the code is typed', async () => {
+      const calls = { n: 0 }
+      const h = await start({ fetch: verifyAnswers([403], calls) })
+      const cookie = pendingOf(await openLink(h, mailToken({ exp: NOW / 1000 + 60 })))
+      h.clock.now += 60_000
+      expect((await submitCode(h, cookie)).location).toBe('/login')
+      expect(calls.n).toBe(0)
+    })
+  })
+
   it('creates a pending cookie, verifies TOTP with the same token, and consumes it', async () => {
     const token = mailToken({ user: 16, account: 16 })
     const calls: Array<{ url: string; init?: RequestInit }> = []

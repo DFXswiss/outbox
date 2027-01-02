@@ -578,7 +578,12 @@ describe('X publisher client', () => {
     { label: 'a network failure', answer: () => { throw new Error('socket failed') }, error: 'Network request failed' },
     // Shape: https://docs.x.com/x-api/fundamentals/response-codes-and-errors
     { label: 'HTTP 503', answer: () => json({ title: 'Unavailable' }, 503), error: 'HTTP 503: Unavailable' },
-    { label: 'HTTP 429', answer: () => json({ title: 'Too Many Requests' }, 429), error: 'HTTP 429: Too Many Requests' }
+    { label: 'HTTP 429', answer: () => json({ title: 'Too Many Requests' }, 429), error: 'HTTP 429: Too Many Requests' },
+    // Constructed: answers that do not come from the OAuth endpoint itself, such as an edge or a redirect.
+    { label: 'HTTP 302', answer: () => new Response(null, { status: 302, headers: { location: 'https://x.invalid/elsewhere' } }), error: 'HTTP 302' },
+    { label: 'HTTP 403', answer: () => new Response('<html>Blocked</html>', { status: 403 }), error: 'HTTP 403' },
+    { label: 'HTTP 404', answer: () => json({ title: 'Not Found' }, 404), error: 'HTTP 404: Not Found' },
+    { label: 'HTTP 200 without an access token', answer: () => json({ token_type: 'bearer' }), error: 'HTTP 200' }
   ])('when the token refresh ends in $label', ({ answer, error }) => {
     const image = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
     it.each([
@@ -597,6 +602,15 @@ describe('X publisher client', () => {
       expect(response.result.uncertain).toBe(uncertain)
       expect(x.loginRequired()).toBe(false)
     })
+  })
+
+  it.each([400, 401])('asks for a new login when X refuses the refresh with HTTP %s', async (status) => {
+    db.prepare('UPDATE x_credentials SET accessTokenExpiresAt = NULL WHERE id = 1').run()
+    // Shape: https://docs.x.com/fundamentals/authentication/oauth-2-0/authorization-code
+    const x = client(async () => json({ error: 'invalid_client' }, status))
+    const response = await x.postTweet('hello', NOW + 20_000)
+    expect(response).toEqual({ result: { channel: 'x', ok: false, error: `HTTP ${status}: invalid_client` }, needsLogin: true })
+    expect(x.loginRequired()).toBe(true)
   })
 
   it('reports a required login when X refuses the refresh during a probe, until a refresh succeeds', async () => {
